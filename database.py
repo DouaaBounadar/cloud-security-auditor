@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 import json
 import os
@@ -192,6 +193,14 @@ def save_cartography_result(
     started_at = metadata.get("started_at") or _utc_now()
     finished_at = metadata.get("finished_at") or _utc_now()
 
+    identity = metadata.get("identity") or {}
+
+    identity_arn = (
+        metadata.get("identity_arn")
+        or metadata.get("caller_arn")
+        or identity.get("Arn")
+    )
+
     with get_connection(db_path) as conn:
         cur = conn.execute(
             """
@@ -206,7 +215,7 @@ def save_cartography_result(
                 finished_at,
                 metadata.get("account_id"),
                 metadata.get("region"),
-                metadata.get("identity_arn") or metadata.get("caller_arn"),
+                identity_arn,
                 json.dumps(service_statuses, ensure_ascii=False),
                 status,
                 json.dumps(summary, ensure_ascii=False),
