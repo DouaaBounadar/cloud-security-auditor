@@ -1,3 +1,4 @@
+import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -188,12 +189,33 @@ def _load_ocsf_records(prowler_file: str | Path) -> list[dict[str, Any]]:
 
 
 def normalize_prowler_finding(record: dict[str, Any]) -> dict[str, Any]:
-    """Normalise un enregistrement Prowler OCSF vers le schéma findings."""
-    finding_info = record.get("finding_info", {})
-    metadata = record.get("metadata", {})
-    resources = record.get("resources", [])
-    first_res = resources[0] if isinstance(resources, list) and resources else {}
-    compliance = record.get("unmapped", {}).get("compliance", {})
+    """Normalise un enregistrement Prowler OCSF vers le schéma findings.
+
+    Préserve tous les anciens champs ainsi que les informations sources
+    essentielles (``status_detail``, ``risk_details``, références, données de
+    ressource et enregistrement brut dans ``details["ocsf_raw"]``).
+    """
+    if not isinstance(record, dict):
+        record = {}
+
+    raw_finding_info = record.get("finding_info")
+    finding_info = raw_finding_info if isinstance(raw_finding_info, dict) else {}
+
+    raw_metadata = record.get("metadata")
+    metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+
+    raw_resources = record.get("resources")
+    resources = raw_resources if isinstance(raw_resources, list) else []
+    first_res = resources[0] if resources and isinstance(resources[0], dict) else {}
+
+    raw_unmapped = record.get("unmapped")
+    unmapped = raw_unmapped if isinstance(raw_unmapped, dict) else {}
+
+    raw_remediation = record.get("remediation")
+    remediation = raw_remediation if isinstance(raw_remediation, dict) else {}
+
+    raw_compliance = unmapped.get("compliance")
+    compliance = raw_compliance if isinstance(raw_compliance, dict) else {}
 
     rule_id = (
         metadata.get("event_code")
@@ -202,7 +224,7 @@ def normalize_prowler_finding(record: dict[str, Any]) -> dict[str, Any]:
         or "unknown_rule"
     )
     framework = None
-    if isinstance(compliance, dict) and compliance:
+    if compliance:
         framework = ", ".join(sorted(compliance.keys()))
     elif record.get("framework"):
         framework = str(record["framework"])
@@ -212,6 +234,33 @@ def normalize_prowler_finding(record: dict[str, Any]) -> dict[str, Any]:
     resource_id = first_res.get("uid") or first_res.get("name") or record.get("resource_id")
     title = str(finding_info.get("title") or record.get("message") or rule_id)
 
+    remediation_references = remediation.get("references")
+    if not isinstance(remediation_references, list):
+        remediation_references = []
+
+    additional_urls = unmapped.get("additional_urls")
+    if not isinstance(additional_urls, list):
+        additional_urls = []
+
+    categories = unmapped.get("categories")
+    if not isinstance(categories, list):
+        categories = []
+
+    resource_data = first_res.get("data")
+    if not isinstance(resource_data, (dict, list)):
+        resource_data = None
+
+    resources_all = [
+        {
+            "uid": res.get("uid"),
+            "name": res.get("name"),
+            "type": res.get("type"),
+            "region": res.get("region"),
+        }
+        for res in resources
+        if isinstance(res, dict)
+    ]
+
     return {
         "rule_id": str(rule_id),
         "framework": framework,
@@ -220,11 +269,30 @@ def normalize_prowler_finding(record: dict[str, Any]) -> dict[str, Any]:
         "resource_id": str(resource_id) if resource_id else None,
         "title": title,
         "details": {
+            "schema_version": "1.1",
             "description": finding_info.get("desc") or record.get("status_detail"),
+            "status_detail": record.get("status_detail"),
+            "message": record.get("message"),
+            "risk_details": record.get("risk_details"),
             "region": first_res.get("region"),
             "resource_type": first_res.get("type"),
-            "remediation": record.get("remediation", {}).get("desc"),
-            "compliance": compliance,
+            "resource_name": first_res.get("name"),
+            "resource_labels": copy.deepcopy(first_res.get("labels")) if isinstance(first_res.get("labels"), list) else [],
+            "resource_data": copy.deepcopy(resource_data),
+            "resources_count": len(resources_all),
+            "resources_all": resources_all,
+            "remediation": remediation.get("desc"),
+            "remediation_references": copy.deepcopy(remediation_references),
+            "related_url": unmapped.get("related_url"),
+            "additional_urls": copy.deepcopy(additional_urls),
+            "categories": copy.deepcopy(categories),
+            "notes": unmapped.get("notes"),
+            "depends_on": unmapped.get("depends_on"),
+            "related_to": unmapped.get("related_to"),
+            "attacks": copy.deepcopy(finding_info.get("attacks")),
+            "finding_types": copy.deepcopy(finding_info.get("types")),
+            "compliance": copy.deepcopy(compliance),
+            "ocsf_raw": copy.deepcopy(record),
         },
     }
 

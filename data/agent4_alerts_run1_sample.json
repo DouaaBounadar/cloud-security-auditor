@@ -1,0 +1,172 @@
+[
+  {
+    "target_ref": "finding:4",
+    "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+    "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+    "assessment_status": "INCONCLUSIVE",
+    "requires_human_review": true,
+    "alerts": [
+      {
+        "alert_id": "alert_finding_4_contradiction_c7e06fa3067c",
+        "alert_type": "CONTRADICTION",
+        "target_ref": "finding:4",
+        "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+        "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+        "description": "The finding is marked as CRITICAL, yet it describes a policy that does not allow full administrative privileges, which is generally a positive security practice.",
+        "evidence_to_verify": [],
+        "missing_information": [],
+        "verification_route": "RAG",
+        "alert_status": "PENDING_RAG",
+        "recommended_action": "VERIFY_CONTRADICTION_WITH_RAG",
+        "verification_required": true,
+        "human_review_required": false
+      },
+      {
+        "alert_id": "alert_finding_4_unsupported_evidence_3181d45b0d5e",
+        "alert_type": "UNSUPPORTED_EVIDENCE",
+        "target_ref": "finding:4",
+        "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+        "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+        "description": "Certaines preuves de I ne sont pas retrouvées dans le contexte.",
+        "evidence_to_verify": [
+          {
+            "axis": "I",
+            "evidence": "Attached AWS-managed IAM policy does not allow '*:*' administrative privileges"
+          },
+          {
+            "axis": "I",
+            "evidence": "Apply least privilege"
+          }
+        ],
+        "evidence_context": {
+          "target_ref": "finding:4",
+          "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+          "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+          "axes_concerned": [
+            "I"
+          ],
+          "treat_as_unverified_not_false": true
+        },
+        "missing_information": [],
+        "verification_route": "RAG",
+        "alert_status": "PENDING_RAG",
+        "recommended_action": "VERIFY_EVIDENCE_WITH_RAG",
+        "verification_required": true,
+        "human_review_required": false
+      },
+      {
+        "alert_id": "alert_finding_4_insufficient_information_07a6fc637917",
+        "alert_type": "INSUFFICIENT_INFORMATION",
+        "target_ref": "finding:4",
+        "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+        "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+        "description": "The actual attachment and usage context of the policy are unknown due to missing Boto3 data. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam::aws:policy/AdministratorAccess'.",
+        "evidence_to_verify": [],
+        "missing_information": [
+          "PolicyName",
+          "AttachmentCount",
+          "DefaultVersionId"
+        ],
+        "verification_route": "HUMAN_REVIEW",
+        "alert_status": "HUMAN_REVIEW_REQUIRED",
+        "recommended_action": "MARK_INCONCLUSIVE_HUMAN_REVIEW_REQUIRED",
+        "verification_required": true,
+        "human_review_required": true,
+        "collection_request": null,
+        "inconclusive_reason": "Disponibilité des permissions IAM (iam:ListPolicies) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+      }
+    ],
+    "inconclusive_reason": "Disponibilité des permissions IAM (iam:ListPolicies) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+  },
+  {
+    "target_ref": "finding:17",
+    "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+    "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less",
+    "assessment_status": "INCONCLUSIVE",
+    "requires_human_review": true,
+    "alerts": [
+      {
+        "alert_id": "alert_finding_17_insufficient_information_b50a15d8212a",
+        "alert_type": "INSUFFICIENT_INFORMATION",
+        "target_ref": "finding:17",
+        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less",
+        "description": "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'.",
+        "evidence_to_verify": [],
+        "missing_information": [
+          "PasswordPolicy"
+        ],
+        "verification_route": "HUMAN_REVIEW",
+        "alert_status": "HUMAN_REVIEW_REQUIRED",
+        "recommended_action": "MARK_INCONCLUSIVE_HUMAN_REVIEW_REQUIRED",
+        "verification_required": true,
+        "human_review_required": true,
+        "collection_request": null,
+        "inconclusive_reason": "Disponibilité des permissions IAM (iam:GetAccountPasswordPolicy) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+      }
+    ],
+    "inconclusive_reason": "Disponibilité des permissions IAM (iam:GetAccountPasswordPolicy) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+  },
+  {
+    "target_ref": "finding:18",
+    "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+    "rule_id": "iam_password_policy_lowercase",
+    "assessment_status": "INCONCLUSIVE",
+    "requires_human_review": true,
+    "alerts": [
+      {
+        "alert_id": "alert_finding_18_unsupported_evidence_13ecb11735d2",
+        "alert_type": "UNSUPPORTED_EVIDENCE",
+        "target_ref": "finding:18",
+        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "rule_id": "iam_password_policy_lowercase",
+        "description": "Certaines preuves de G ne sont pas retrouvées dans le contexte.",
+        "evidence_to_verify": [
+          {
+            "axis": "G",
+            "evidence": "IAM password policy requires at least one lowercase letter"
+          },
+          {
+            "axis": "G",
+            "evidence": "severity: LOW"
+          }
+        ],
+        "evidence_context": {
+          "target_ref": "finding:18",
+          "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+          "rule_id": "iam_password_policy_lowercase",
+          "axes_concerned": [
+            "G"
+          ],
+          "treat_as_unverified_not_false": true
+        },
+        "missing_information": [],
+        "verification_route": "RAG",
+        "alert_status": "PENDING_RAG",
+        "recommended_action": "VERIFY_EVIDENCE_WITH_RAG",
+        "verification_required": true,
+        "human_review_required": false
+      },
+      {
+        "alert_id": "alert_finding_18_insufficient_information_6eef4481ebee",
+        "alert_type": "INSUFFICIENT_INFORMATION",
+        "target_ref": "finding:18",
+        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "rule_id": "iam_password_policy_lowercase",
+        "description": "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'.",
+        "evidence_to_verify": [],
+        "missing_information": [
+          "PasswordPolicy"
+        ],
+        "verification_route": "HUMAN_REVIEW",
+        "alert_status": "HUMAN_REVIEW_REQUIRED",
+        "recommended_action": "MARK_INCONCLUSIVE_HUMAN_REVIEW_REQUIRED",
+        "verification_required": true,
+        "human_review_required": true,
+        "collection_request": null,
+        "inconclusive_reason": "Disponibilité des permissions IAM (iam:GetAccountPasswordPolicy) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+      }
+    ],
+    "inconclusive_reason": "Disponibilité des permissions IAM (iam:GetAccountPasswordPolicy) non confirmée dans les statuts de collecte pour le service 'iam' (aucune supposition de permission autorisée sans attestation explicite) ; vérification humaine requise."
+  }
+]

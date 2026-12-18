@@ -1,0 +1,203 @@
+{
+  "run_id": 1,
+  "status": "COMPLETED",
+  "assessed_at": "2026-12-17T14:10:56.245480+00:00",
+  "summary": {
+    "total": 3,
+    "CRITICAL": 0,
+    "HIGH": 3,
+    "MEDIUM": 0,
+    "LOW": 0
+  },
+  "assessments": [
+    {
+      "target_type": "FINDING",
+      "target_ref": "finding:4",
+      "score": 62.0,
+      "level": "HIGH",
+      "factors": {
+        "mode": "hybrid_llm",
+        "formula": "Score = ((0.4*G + 0.3*E + 0.3*I) / 5) * 100",
+        "weights": {
+          "G": 0.4,
+          "E": 0.3,
+          "I": 0.3
+        },
+        "G": 4.0,
+        "E": 3.0,
+        "I": 2.0,
+        "R": 3.1,
+        "llm_proposal": {
+          "G": {
+            "score": 3,
+            "justification": "The finding indicates that an AWS-managed IAM policy is attached without '*:*' administrative privileges, which is a positive security measure. However, the severity is marked as 'CRITICAL' in the data, suggesting a potential misconfiguration or misunderstanding.",
+            "evidences": [
+              "Attached AWS-managed IAM policy does not allow '*:*' administrative privileges",
+              "severity: CRITICAL"
+            ]
+          },
+          "E": {
+            "score": 3,
+            "justification": "The exposure level is indeterminate due to missing data about the actual attachment of the policy and its usage context. The absence of Boto3 resource data further complicates the assessment.",
+            "evidences": [
+              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam::aws:policy/AdministratorAccess'."
+            ]
+          },
+          "I": {
+            "score": 2,
+            "justification": "The impact is considered low because the policy does not grant full administrative privileges, which aligns with best practices for least privilege. However, the critical severity suggests potential implications if misconfigured.",
+            "evidences": [
+              "Attached AWS-managed IAM policy does not allow '*:*' administrative privileges",
+              "Apply least privilege"
+            ]
+          },
+          "contradictions": [
+            "The finding is marked as CRITICAL, yet it describes a policy that does not allow full administrative privileges, which is generally a positive security practice."
+          ],
+          "uncertainties": [
+            "The actual attachment and usage context of the policy are unknown due to missing Boto3 data."
+          ],
+          "global_summary": "The finding highlights a policy configuration that avoids full administrative privileges, which is generally positive. However, the critical severity rating and lack of detailed exposure information introduce uncertainties about the actual risk level."
+        },
+        "validation_notes": [
+          "Certaines preuves de I ne sont pas retrouvées dans le contexte.",
+          "Le G proposé (3.0) est inférieur au plancher associé à la sévérité Prowler CRITICAL. G ajusté à 4."
+        ],
+        "contradictions": [
+          "The finding is marked as CRITICAL, yet it describes a policy that does not allow full administrative privileges, which is generally a positive security practice.",
+          "Le G proposé (3.0) est inférieur au plancher associé à la sévérité Prowler CRITICAL. G ajusté à 4."
+        ],
+        "uncertainties": [
+          "The actual attachment and usage context of the policy are unknown due to missing Boto3 data.",
+          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam::aws:policy/AdministratorAccess'."
+        ],
+        "resource_id": "arn:aws:iam::aws:policy/AdministratorAccess",
+        "rule_id": "iam_aws_attached_policy_no_administrative_privileges"
+      },
+      "justification": "G=4, E=3, I=2 => R=3.10/5 => Score=62.00/100 (HIGH). The finding highlights a policy configuration that avoids full administrative privileges, which is generally positive. However, the critical severity rating and lack of detailed exposure information introduce uncertainties about the actual risk level."
+    },
+    {
+      "target_type": "FINDING",
+      "target_ref": "finding:17",
+      "score": 60.0,
+      "level": "HIGH",
+      "factors": {
+        "mode": "hybrid_llm",
+        "formula": "Score = ((0.4*G + 0.3*E + 0.3*I) / 5) * 100",
+        "weights": {
+          "G": 0.4,
+          "E": 0.3,
+          "I": 0.3
+        },
+        "G": 3.0,
+        "E": 3.0,
+        "I": 3.0,
+        "R": 3.0,
+        "llm_proposal": {
+          "G": {
+            "score": 3,
+            "justification": "La politique de mot de passe IAM n'expire pas les mots de passe dans les 90 jours, ce qui est une pratique de sécurité recommandée pour limiter l'exposition aux mots de passe compromis.",
+            "evidences": [
+              "IAM account password policy enforces password expiration within 90 days or less",
+              "status_code: FAIL",
+              "severity: MEDIUM"
+            ]
+          },
+          "E": {
+            "score": 3,
+            "justification": "L'exposition est indéterminée car il n'y a pas de preuve directe de l'accès externe ou interne. L'absence de données Boto3 rend difficile l'évaluation de l'exposition réelle.",
+            "evidences": [
+              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+            ]
+          },
+          "I": {
+            "score": 3,
+            "justification": "L'impact potentiel est modéré car le non-respect des meilleures pratiques de sécurité des mots de passe peut augmenter le risque de compromission des comptes IAM.",
+            "evidences": [
+              "IAM account password policy enforces password expiration within 90 days or less",
+              "severity: MEDIUM"
+            ]
+          },
+          "contradictions": [],
+          "uncertainties": [
+            "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe."
+          ],
+          "global_summary": "La politique de mot de passe IAM ne respecte pas les meilleures pratiques de sécurité en n'expirant pas les mots de passe dans les 90 jours, ce qui présente un risque modéré. L'exposition réelle est indéterminée en raison de l'absence de données Boto3."
+        },
+        "validation_notes": [],
+        "contradictions": [],
+        "uncertainties": [
+          "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe.",
+          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+        ],
+        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less"
+      },
+      "justification": "G=3, E=3, I=3 => R=3.00/5 => Score=60.00/100 (HIGH). La politique de mot de passe IAM ne respecte pas les meilleures pratiques de sécurité en n'expirant pas les mots de passe dans les 90 jours, ce qui présente un risque modéré. L'exposition réelle est indéterminée en raison de l'absence de données Boto3."
+    },
+    {
+      "target_type": "FINDING",
+      "target_ref": "finding:18",
+      "score": 52.0,
+      "level": "HIGH",
+      "factors": {
+        "mode": "hybrid_llm",
+        "formula": "Score = ((0.4*G + 0.3*E + 0.3*I) / 5) * 100",
+        "weights": {
+          "G": 0.4,
+          "E": 0.3,
+          "I": 0.3
+        },
+        "G": 2.0,
+        "E": 3.0,
+        "I": 3.0,
+        "R": 2.6,
+        "llm_proposal": {
+          "G": {
+            "score": 2,
+            "justification": "Le problème détecté concerne une politique de mot de passe IAM qui ne requiert pas de lettre minuscule. Bien que cela soit une faiblesse de sécurité, elle est classée comme 'LOW' par le système, ce qui indique une gravité faible.",
+            "evidences": [
+              "IAM password policy requires at least one lowercase letter",
+              "severity: LOW"
+            ]
+          },
+          "E": {
+            "score": 3,
+            "justification": "L'exposition réelle de cette faiblesse est indéterminée car il n'y a pas de données sur l'accès externe ou interne à cette politique de mot de passe. De plus, l'absence de ressource Boto3 correspondante rend difficile l'évaluation de l'exposition.",
+            "evidences": [
+              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+            ]
+          },
+          "I": {
+            "score": 3,
+            "justification": "L'impact potentiel est modéré car une politique de mot de passe faible peut être exploitée pour des accès non autorisés, mais cela dépend de la combinaison avec d'autres mesures de sécurité. Les findings corrélés indiquent d'autres faiblesses potentielles dans la politique de mot de passe.",
+            "evidences": [
+              "IAM account password policy enforces password expiration within 90 days or less",
+              "IAM password policy requires passwords to be at least 14 characters long",
+              "IAM password policy requires at least one number",
+              "IAM password policy prevents reuse of the last 24 passwords",
+              "IAM password policy requires at least one symbol",
+              "IAM password policy requires at least one uppercase letter"
+            ]
+          },
+          "contradictions": [],
+          "uncertainties": [
+            "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile."
+          ],
+          "global_summary": "La politique de mot de passe IAM ne requiert pas de lettre minuscule, ce qui est une faiblesse de sécurité de faible gravité. L'exposition est indéterminée en raison de l'absence de données sur l'accès à la politique. L'impact potentiel est modéré, car cela pourrait faciliter des accès non autorisés si combiné avec d'autres faiblesses."
+        },
+        "validation_notes": [
+          "Certaines preuves de G ne sont pas retrouvées dans le contexte."
+        ],
+        "contradictions": [],
+        "uncertainties": [
+          "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile.",
+          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+        ],
+        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "rule_id": "iam_password_policy_lowercase"
+      },
+      "justification": "G=2, E=3, I=3 => R=2.60/5 => Score=52.00/100 (HIGH). La politique de mot de passe IAM ne requiert pas de lettre minuscule, ce qui est une faiblesse de sécurité de faible gravité. L'exposition est indéterminée en raison de l'absence de données sur l'accès à la politique. L'impact potentiel est modéré, car cela pourrait faciliter des accès non autorisés si combiné avec d'autres faiblesses."
+    }
+  ]
+}

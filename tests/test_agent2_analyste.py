@@ -1,0 +1,358 @@
+"""Tests unitaires locaux pour agents/agent2_analyste.py (bases SQLite temporaires uniquement)."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import gc
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from agents.agent2_analyste import detect_drift, import_prowler_findings, normalize_prowler_finding
+from database import approve_baseline, get_connection, init_db, save_cartography_result
+
+
+def _sample_ocsf_fail_record() -> dict:
+    """Enregistrement OCSF fidèle à iam_aws_attached_policy_no_administrative_privileges."""
+    return {
+        "metadata": {"event_code": "iam_aws_attached_policy_no_administrative_privileges"},
+        "finding_info": {
+            "uid": "prowler-aws-iam-admin-001",
+            "title": "Attached AWS-managed IAM policy does not allow '*:*' administrative privileges",
+            "desc": "IAM AWS-managed policies attached to identities are inspected for '*:*'.",
+            "types": ["Software and Configuration Checks/AWS Security Best Practices"],
+            "attacks": [{"technique": {"uid": "T1078"}}],
+        },
+        "severity": "CRITICAL",
+        "status_code": "FAIL",
+        "status_detail": "AWS policy AdministratorAccess is attached and allows '*:*' administrative privileges.",
+        "message": "AdministratorAccess grants full admin privileges.",
+        "risk_details": "Unrestricted '*:*' access enables any action on any resource.",
+        "resources": [
+            {
+                "uid": "arn:aws:iam::aws:policy/AdministratorAccess",
+                "name": "AdministratorAccess",
+                "type": "AwsIamPolicy",
+                "region": "eu-west-3",
+                "labels": ["iam", "managed-policy"],
+                "data": {"metadata": {"is_aws_managed": True}},
+            }
+        ],
+        "remediation": {
+            "desc": "Detach AdministratorAccess and apply least privilege.",
+            "references": [
+                "https://hub.prowler.com/check/iam_aws_attached_policy_no_administrative_privileges"
+            ],
+        },
+        "unmapped": {
+            "compliance": {"CIS-4.0.1": ["1.16"], "NIST-CSF-2.0": ["PR.AA-05"]},
+            "related_url": "https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html",
+            "additional_urls": ["https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html"],
+            "categories": ["identity"],
+            "notes": "Review attached entities.",
+            "depends_on": [],
+            "related_to": [],
+        },
+    }
+
+
+class TestAgent2Analyste(unittest.TestCase):
+    """Vérifie la normalisation enrichie, la préservation ocsf_raw et la rétrocompatibilité."""
+
+    def test_preserves_ocsf_fields_and_raw_record_without_mutation(self) -> None:
+        raw = _sample_ocsf_fail_record()
+        raw_snapshot = copy.deepcopy(raw)
+
+        normalized = normalize_prowler_finding(raw)
+
+        # Anciens champs conservés à l'identique
+        self.assertEqual(normalized["rule_id"], "iam_aws_attached_policy_no_administrative_privileges")
+        self.assertEqual(normalized["framework"], "CIS-4.0.1, NIST-CSF-2.0")
+        self.assertEqual(normalized["severity"], "CRITICAL")
+        self.assertEqual(normalized["status_code"], "FAIL")
+        self.assertEqual(normalized["resource_id"], "arn:aws:iam::aws:policy/AdministratorAccess")
+        self.assertEqual(
+            normalized["title"],
+            "Attached AWS-managed IAM policy does not allow '*:*' administrative privileges",
+        )
+
+        details = normalized["details"]
+        # Anciennes clés details préservées
+        self.assertEqual(
+            details["description"],
+            "IAM AWS-managed policies attached to identities are inspected for '*:*'.",
+        )
+        self.assertEqual(details["region"], "eu-west-3")
+        self.assertEqual(details["resource_type"], "AwsIamPolicy")
+        self.assertEqual(details["remediation"], "Detach AdministratorAccess and apply least privilege.")
+        self.assertEqual(details["compliance"], {"CIS-4.0.1": ["1.16"], "NIST-CSF-2.0": ["PR.AA-05"]})
+
+        # Nouvelles clés critiques préservées
+        self.assertEqual(details["schema_version"], "1.1")
+        self.assertEqual(
+            details["status_detail"],
+            "AWS policy AdministratorAccess is attached and allows '*:*' administrative privileges.",
+        )
+        self.assertEqual(details["risk_details"], "Unrestricted '*:*' access enables any action on any resource.")
+        self.assertEqual(
+            details["remediation_references"],
+            ["https://hub.prowler.com/check/iam_aws_attached_policy_no_administrative_privileges"],
+        )
+        self.assertEqual(
+            details["related_url"],
+            "https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html",
+        )
+        self.assertEqual(details["resource_data"], {"metadata": {"is_aws_managed": True}})
+        self.assertEqual(details["resource_name"], "AdministratorAccess")
+        self.assertEqual(details["resources_count"], 1)
+        self.assertEqual(details["ocsf_raw"], raw_snapshot)
+
+        # La mutation des données normalisées (y compris resource_labels et ocsf_raw)
+        # ne modifie jamais le record OCSF d'origine.
+        details["resource_labels"].append("mutated-label")
+        details["resource_data"]["metadata"]["is_aws_managed"] = False
+        details["remediation_references"].append("https://mutated.example")
+        details["compliance"]["CIS-4.0.1"].append("9.99")
+        details["ocsf_raw"]["status_detail"] = "mutated"
+        self.assertEqual(raw, raw_snapshot)
+
+    def test_import_prowler_findings_supports_ndjson_temp_file(self) -> None:
+        rec_fail = _sample_ocsf_fail_record()
+        rec_pass = copy.deepcopy(rec_fail)
+        rec_pass["status_code"] = "PASS"
+        rec_pass["status_detail"] = "No admin policy attached."
+        rec_pass["resources"][0]["uid"] = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            db_path = tmp / "ndjson_temp.db"
+            ndjson_path = tmp / "prowler_sample.ndjson"
+            ndjson_path.write_text(
+                json.dumps(rec_fail) + "\n" + json.dumps(rec_pass) + "\n",
+                encoding="utf-8",
+            )
+            init_db(db_path)
+            ids = save_cartography_result(
+                {
+                    "scan_metadata": {
+                        "scan_id": "scan-ndjson",
+                        "started_at": "2026-12-18T10:00:00Z",
+                        "finished_at": "2026-12-18T10:01:00Z",
+                        "account_id": "123456789012",
+                        "region": "eu-west-3",
+                        "status": "COMPLETED",
+                    },
+                    "service_statuses": {"iam": {"status": "COMPLETED", "operations": []}},
+                    "resources": [],
+                    "errors": [],
+                    "collection_summary": {},
+                },
+                db_path=db_path,
+            )
+
+            res = import_prowler_findings(
+                run_id=ids["run_id"],
+                snapshot_id=ids["snapshot_id"],
+                prowler_file=ndjson_path,
+                save_to_db=True,
+                db_path=db_path,
+            )
+            self.assertEqual(res["status"], "COMPLETED")
+            self.assertEqual(res["summary"], {"total": 2, "fail": 1, "pass": 1, "other": 0})
+            with contextlib.closing(get_connection(db_path)) as conn:
+                rows = conn.execute("SELECT status_code, details_json FROM findings ORDER BY id").fetchall()
+            self.assertEqual([r["status_code"] for r in rows], ["FAIL", "PASS"])
+            self.assertEqual(json.loads(rows[0]["details_json"])["ocsf_raw"], rec_fail)
+            self.assertEqual(json.loads(rows[1]["details_json"])["ocsf_raw"], rec_pass)
+            gc.collect()
+
+    def test_detect_drift_no_baseline_and_added_removed_modified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "drift_temp.db"
+            init_db(db_path)
+
+            base_ids = save_cartography_result(
+                {
+                    "scan_metadata": {
+                        "scan_id": "scan-base",
+                        "started_at": "2026-12-18T09:00:00Z",
+                        "finished_at": "2026-12-18T09:01:00Z",
+                        "account_id": "123456789012",
+                        "region": "eu-west-3",
+                        "status": "COMPLETED",
+                    },
+                    "service_statuses": {"s3": {"status": "COMPLETED", "operations": []}},
+                    "resources": [
+                        {
+                            "resource_id": "bucket-mod",
+                            "arn": "arn:aws:s3:::bucket-mod",
+                            "resource_type": "AWS::S3::Bucket",
+                            "service": "s3",
+                            "region": "eu-west-3",
+                            "account_id": "123456789012",
+                            "properties": {"versioning": "Enabled"},
+                        },
+                        {
+                            "resource_id": "bucket-old",
+                            "arn": "arn:aws:s3:::bucket-old",
+                            "resource_type": "AWS::S3::Bucket",
+                            "service": "s3",
+                            "region": "eu-west-3",
+                            "account_id": "123456789012",
+                            "properties": {"versioning": "Suspended"},
+                        },
+                    ],
+                    "errors": [],
+                    "collection_summary": {},
+                },
+                db_path=db_path,
+            )
+
+            # Sans baseline approuvée
+            no_base = detect_drift(
+                run_id=base_ids["run_id"],
+                snapshot_id=base_ids["snapshot_id"],
+                db_path=db_path,
+            )
+            self.assertEqual(no_base["status"], "NO_BASELINE")
+
+            # Approbation puis détection ADDED / REMOVED / MODIFIED
+            approve_baseline(base_ids["snapshot_id"], approved_by="tester", db_path=db_path)
+            curr_ids = save_cartography_result(
+                {
+                    "scan_metadata": {
+                        "scan_id": "scan-curr",
+                        "started_at": "2026-12-18T10:00:00Z",
+                        "finished_at": "2026-12-18T10:01:00Z",
+                        "account_id": "123456789012",
+                        "region": "eu-west-3",
+                        "status": "COMPLETED",
+                    },
+                    "service_statuses": {"s3": {"status": "COMPLETED", "operations": []}},
+                    "resources": [
+                        {
+                            "resource_id": "bucket-mod",
+                            "arn": "arn:aws:s3:::bucket-mod",
+                            "resource_type": "AWS::S3::Bucket",
+                            "service": "s3",
+                            "region": "eu-west-3",
+                            "account_id": "123456789012",
+                            "properties": {"versioning": "Suspended"},
+                        },
+                        {
+                            "resource_id": "bucket-new",
+                            "arn": "arn:aws:s3:::bucket-new",
+                            "resource_type": "AWS::S3::Bucket",
+                            "service": "s3",
+                            "region": "eu-west-3",
+                            "account_id": "123456789012",
+                            "properties": {"versioning": "Enabled"},
+                        },
+                    ],
+                    "errors": [],
+                    "collection_summary": {},
+                },
+                db_path=db_path,
+            )
+
+            drift_res = detect_drift(
+                run_id=curr_ids["run_id"],
+                snapshot_id=curr_ids["snapshot_id"],
+                db_path=db_path,
+            )
+            self.assertEqual(drift_res["status"], "COMPLETED")
+            self.assertEqual(
+                drift_res["summary"],
+                {"added": 1, "removed": 1, "modified": 1, "total": 3},
+            )
+            by_id = {d["resource_id"]: d["change_type"] for d in drift_res["drifts"]}
+            self.assertEqual(
+                by_id,
+                {"bucket-new": "ADDED", "bucket-old": "REMOVED", "bucket-mod": "MODIFIED"},
+            )
+            gc.collect()
+
+    def test_null_fields_and_minimal_legacy_record_do_not_crash(self) -> None:
+        null_record = {
+            "metadata": None,
+            "finding_info": None,
+            "resources": None,
+            "unmapped": None,
+            "remediation": None,
+            "severity": None,
+            "status_code": "FAIL",
+            "status_detail": "Fallback detail when desc is missing.",
+        }
+        normalized = normalize_prowler_finding(null_record)
+        self.assertEqual(normalized["rule_id"], "unknown_rule")
+        self.assertEqual(normalized["severity"], "UNKNOWN")
+        self.assertEqual(normalized["details"]["description"], "Fallback detail when desc is missing.")
+        self.assertEqual(normalized["details"]["status_detail"], "Fallback detail when desc is missing.")
+        self.assertEqual(normalized["details"]["remediation_references"], [])
+        self.assertEqual(normalized["details"]["compliance"], {})
+        self.assertEqual(normalized["details"]["ocsf_raw"], null_record)
+
+    def test_multiple_resources_keep_primary_id_and_record_all(self) -> None:
+        record = _sample_ocsf_fail_record()
+        record["resources"].append(
+            {
+                "uid": "arn:aws:iam::123456789012:role/AppRole",
+                "name": "AppRole",
+                "type": "AwsIamRole",
+                "region": "eu-west-3",
+            }
+        )
+        normalized = normalize_prowler_finding(record)
+        self.assertEqual(normalized["resource_id"], "arn:aws:iam::aws:policy/AdministratorAccess")
+        self.assertEqual(normalized["details"]["resources_count"], 2)
+        self.assertEqual(len(normalized["details"]["resources_all"]), 2)
+
+    def test_import_prowler_findings_persists_ocsf_raw_in_temp_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            db_path = tmp / "test_temp.db"
+            prowler_path = tmp / "prowler_sample.json"
+            record = _sample_ocsf_fail_record()
+            prowler_path.write_text(json.dumps([record]), encoding="utf-8")
+
+            init_db(db_path)
+            ids = save_cartography_result(
+                {
+                    "scan_metadata": {
+                        "scan_id": "scan-temp-1",
+                        "started_at": "2026-12-18T10:00:00Z",
+                        "finished_at": "2026-12-18T10:01:00Z",
+                        "account_id": "123456789012",
+                        "region": "eu-west-3",
+                        "status": "COMPLETED",
+                    },
+                    "service_statuses": {"iam": {"status": "COMPLETED", "operations": []}},
+                    "resources": [],
+                    "errors": [],
+                    "collection_summary": {},
+                },
+                db_path=db_path,
+            )
+
+            res = import_prowler_findings(
+                run_id=ids["run_id"],
+                snapshot_id=ids["snapshot_id"],
+                prowler_file=prowler_path,
+                save_to_db=True,
+                db_path=db_path,
+            )
+            self.assertEqual(res["status"], "COMPLETED")
+            self.assertEqual(res["summary"]["fail"], 1)
+
+            with contextlib.closing(get_connection(db_path)) as conn:
+                row = conn.execute("SELECT details_json FROM findings WHERE run_id = ?", (ids["run_id"],)).fetchone()
+            details = json.loads(row["details_json"])
+            self.assertEqual(details["status_detail"], record["status_detail"])
+            self.assertEqual(details["ocsf_raw"], record)
+            gc.collect()
+
+
+if __name__ == "__main__":
+    unittest.main()
