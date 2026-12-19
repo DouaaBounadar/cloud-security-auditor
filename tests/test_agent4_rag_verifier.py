@@ -6,7 +6,7 @@ Vérifie également la non-régression complète et l'intégration avec detect_a
 """
 
 from __future__ import annotations
-
+from pathlib import Path
 import json
 import unittest
 from typing import Any, Dict, List
@@ -25,9 +25,10 @@ from agents.agent4_alert_detector import (
     ROUTE_HUMAN_REVIEW,
     ROUTE_RAG,
     detect_alerts,
+    
 )
 from agents.agent4_rag_verifier import (
-    ALERT_STATUS_RAG_CONFIRMED,
+   ALERT_STATUS_RAG_CONFIRMED,
     ALERT_STATUS_RAG_INCONCLUSIVE,
     ALERT_STATUS_RAG_REFUTED,
     SOURCE_AWS_OFFICIAL,
@@ -39,6 +40,7 @@ from agents.agent4_rag_verifier import (
     VERDICT_REFUTED,
     DocumentChunk,
     KnowledgeBase,
+    build_openai_rag_verifier,
     verify_agent4_alerts,
     verify_alert_with_rag,
 )
@@ -1184,7 +1186,243 @@ class TestAgent4RagVerifier(unittest.TestCase):
         self.assertIsNotNone(col_alert["collection_request"])
         self.assertEqual(hum_alert["alert_status"], ALERT_STATUS_HUMAN_REVIEW_REQUIRED)
         self.assertTrue(hum_alert["human_review_required"])
+    def test_21_run1_sample_end_to_end_detection_and_rag_regression(self) -> None:
+        """Étape 4 (Régression run1) : Vérifie detect_alerts() puis verify_agent4_alerts() sur data/agent3_result_run1_sample.json."""
+        sample_path = Path(__file__).resolve().parents[1] / "data" / "agent3_result_run1_sample.json"
+        self.assertTrue(sample_path.exists(), f"Fichier d'échantillon introuvable : {sample_path}")
 
+        run1_payload = json.loads(sample_path.read_text(encoding="utf-8"))
+        detected = detect_alerts(run1_payload)
+        self.assertEqual(len(detected), 3)
+
+        by_ref = {item["target_ref"]: item for item in detected}
+        self.assertEqual(set(by_ref.keys()), {"finding:4", "finding:17", "finding:18"})
+
+        # --- finding:4 (AdministratorAccess) ---
+        f4 = by_ref["finding:4"]
+        # Étape 3 (Point 5) : PENDING_RAG maintient PENDING_VERIFICATION tout en gardant requires_human_review=True
+        self.assertEqual(f4["assessment_status"], ASSESSMENT_STATUS_PENDING_VERIFICATION)
+        self.assertTrue(f4["requires_human_review"])
+        f4_types = [a["alert_type"] for a in f4["alerts"]]
+        self.assertEqual(
+            f4_types,
+            [ALERT_CONTRADICTION, ALERT_UNSUPPORTED_EVIDENCE, ALERT_INSUFFICIENT_INFORMATION],
+        )
+        # Étape 1 : le message réel d'ajustement de G ("Le G proposé (3.0)...") ne crée pas de 2e contradiction
+        f4_contradictions = [a for a in f4["alerts"] if a["alert_type"] == ALERT_CONTRADICTION]
+        self.assertEqual(len(f4_contradictions), 1)
+        # Étape 2 : politique AWS-managed -> HUMAN_REVIEW direct, sans collection_request futile
+        f4_insuff = next(a for a in f4["alerts"] if a["alert_type"] == ALERT_INSUFFICIENT_INFORMATION)
+        self.assertEqual(f4_insuff["verification_route"], ROUTE_HUMAN_REVIEW)
+        self.assertIsNone(f4_insuff["collection_request"])
+        self.assertIn("Scope='Local'", f4_insuff["inconclusive_reason"])
+
+        # --- finding:17 (password-policy 90 days) ---
+        f17 = by_ref["finding:17"]
+        self.assertEqual(f17["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
+        self.assertTrue(f17["requires_human_review"])
+        self.assertEqual(len(f17["alerts"]), 1)
+        self.assertEqual(f17["alerts"][0]["alert_type"], ALERT_INSUFFICIENT_INFORMATION)
+        self.assertEqual(f17["alerts"][0]["verification_route"], ROUTE_HUMAN_REVIEW)
+
+        # --- finding:18 (password-policy lowercase + 'severity: LOW') ---
+        f18 = by_ref["finding:18"]
+        self.assertEqual(f18["assessment_status"], ASSESSMENT_STATUS_PENDING_VERIFICATION)
+        self.assertTrue(f18["requires_human_review"])
+        self.assertEqual(
+            [a["alert_type"] for a in f18["alerts"]],
+            [ALERT_UNSUPPORTED_EVIDENCE, ALERT_INSUFFICIENT_INFORMATION],
+        )
+
+        # --- Passage RAG local (sans LLM) sur les alertes run1 ---
+        kb_run1 = KnowledgeBase(
+            [
+                DocumentChunk(
+                    doc_id="prowler-iam-lowercase",
+                    source_type=SOURCE_PROWLER_CONTROL,
+                    title="Prowler Check iam_password_policy_lowercase",
+                    service="iam",
+                    rule_id="iam_password_policy_lowercase",
+                    reference="prowler://checks/aws/iam_password_policy_lowercase",
+                    content="IAM password policy requires at least one lowercase letter.",
+                    tags=("iam", "password_policy", "lowercase"),
+                )
+            ]
+        )
+        verified = verify_agent4_alerts(detected, kb_run1)
+        verified_by_ref = {item["target_ref"]: item for item in verified}
+
+        # Sur finding:18, la preuve technique est confirmée malgré la présence de 'severity: LOW' (Étape 3 Point 4),
+        # mais la revue humaine Boto3 est préservée -> INCONCLUSIVE + requires_human_review=True
+        f18_after = verified_by_ref["finding:18"]
+        f18_rag = next(a for a in f18_after["alerts"] if a["verification_route"] == ROUTE_RAG)
+        f18_hum = next(a for a in f18_after["alerts"] if a["verification_route"] == ROUTE_HUMAN_REVIEW)
+        self.assertEqual(f18_rag["alert_status"], ALERT_STATUS_RAG_CONFIRMED)
+        self.assertEqual(f18_hum["alert_status"], ALERT_STATUS_HUMAN_REVIEW_REQUIRED)
+        self.assertEqual(f18_after["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
+        self.assertTrue(f18_after["requires_human_review"])
+
+        # Sur finding:4 et finding:17, les alertes humaines restent intactes et le statut final est INCONCLUSIVE
+        for ref in ("finding:4", "finding:17"):
+            self.assertEqual(verified_by_ref[ref]["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
+            self.assertTrue(verified_by_ref[ref]["requires_human_review"])
+    def test_22_bm25_prioritizes_rare_technical_terms_over_generic_words(self) -> None:
+        """Étape 5 (BM25) : BM25 classe en premier le document contenant les termes techniques rares (IDF)."""
+        kb = KnowledgeBase(
+            [
+                DocumentChunk(
+                    doc_id="doc-generic-1",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="AWS IAM Security Overview",
+                    service="iam",
+                    reference="aws://iam/overview-1",
+                    content="AWS IAM security policy configuration for AWS accounts and AWS resources.",
+                ),
+                DocumentChunk(
+                    doc_id="doc-generic-2",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="AWS S3 Security Overview",
+                    service="s3",
+                    reference="aws://s3/overview-2",
+                    content="AWS S3 security policy configuration for AWS buckets and AWS resources.",
+                ),
+                DocumentChunk(
+                    doc_id="doc-specific-pab",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="S3 IgnorePublicAcls",
+                    service="s3",
+                    reference="aws://s3/pab",
+                    content="AWS S3 IgnorePublicAcls blocks existing public ACLs on buckets.",
+                ),
+            ]
+        )
+
+        results = kb.search("AWS S3 IgnorePublicAcls existing public ACLs")
+        self.assertGreaterEqual(len(results), 1)
+        self.assertEqual(results[0][0].doc_id, "doc-specific-pab")
+
+    def test_23_knowledge_base_loads_local_directory_and_retrieves_run1_controls(self) -> None:
+        """Étape 5 (KB locale) : KnowledgeBase.from_directory() charge data/knowledge_base/ et filtre NIST_NVD."""
+        kb_dir = Path(__file__).resolve().parents[1] / "data" / "knowledge_base"
+        self.assertTrue(kb_dir.exists(), f"Dossier KB introuvable : {kb_dir}")
+
+        kb = KnowledgeBase.from_directory(kb_dir)
+        self.assertGreaterEqual(len(kb.chunks), 10)
+        source_types = {c.source_type for c in kb.chunks}
+        self.assertEqual(
+            source_types,
+            {SOURCE_AWS_OFFICIAL, SOURCE_PROWLER_CONTROL, SOURCE_CIS_BENCHMARK, SOURCE_NIST_NVD},
+        )
+
+        # Requête sur AdministratorAccess (run1) -> remonte AWS_OFFICIAL / PROWLER_CONTROL, jamais NIST_NVD
+        matches = kb.search(
+            "AdministratorAccess administrative privileges",
+            rule_id="iam_aws_attached_policy_no_administrative_privileges",
+            service="iam",
+        )
+        self.assertGreaterEqual(len(matches), 1)
+        self.assertTrue(all(chunk.source_type != SOURCE_NIST_NVD for chunk, _ in matches))
+        top_ids = {chunk.doc_id for chunk, _ in matches}
+        self.assertIn("prowler-iam-no-admin-001", top_ids)
+
+        # Requête CVE explicite -> autorise NIST_NVD
+        cve_matches = kb.search("CVE-2024-21626 runc container breakout vulnerability")
+        self.assertTrue(any(chunk.source_type == SOURCE_NIST_NVD for chunk, _ in cve_matches))
+
+    def test_24_openai_rag_verifier_adapter_parses_response_without_network(self) -> None:
+        """Étape 5.3 (OpenAI) : build_openai_rag_verifier() envoie le bon payload et s'intègre au RAG sans appel réseau."""
+        captured: Dict[str, Any] = {}
+
+        class _FakeResponse:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> Dict[str, Any]:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "claim_evaluations": [
+                                            {
+                                                "claim_id": "claim_1",
+                                                "verdict": "REFUTED",
+                                                "explanation": "La doc AWS S3 précise qu'IgnorePublicAcls est requis.",
+                                                "supporting_doc_ids": ["aws-s3-pab-001"],
+                                                "conflicting_sources": False,
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                }
+
+        def _fake_post(url: str, headers: Dict[str, str], json: Dict[str, Any], timeout: float) -> _FakeResponse:
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["body"] = json
+            captured["timeout"] = timeout
+            return _FakeResponse()
+
+        verifier = build_openai_rag_verifier(
+            api_key="sk-test-local-only",
+            model="gpt-4o",
+            load_env=False,
+            http_post=_fake_post,
+        )
+        self.assertIsNotNone(verifier)
+
+        alert = _make_rag_alert(
+            alert_type=ALERT_CONTRADICTION,
+            target_ref="finding:501",
+            resource_id="arn:aws:s3:::sample-bucket",
+            rule_id="prowler-aws-s3_bucket_public_access",
+            description=(
+                "Activer BlockPublicAcls supprime et ignore toutes les ACL publiques existantes "
+                "sur un compartiment S3 sans activer IgnorePublicAcls."
+            ),
+        )
+        result = verify_alert_with_rag(alert, self.kb, llm_verifier=verifier)
+
+        self.assertEqual(result["verdict"], VERDICT_REFUTED)
+        self.assertEqual(result["sources_used"][0]["doc_id"], "aws-s3-pab-001")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer sk-test-local-only")
+        self.assertEqual(captured["body"]["model"], "gpt-4o")
+        self.assertEqual(captured["body"]["response_format"], {"type": "json_object"})
+
+    def test_25_openai_rag_verifier_missing_key_and_http_error_fallback(self) -> None:
+        """Étape 5.3 (OpenAI) : clé absente -> None ; erreur HTTP -> repli prudent en INCONCLUSIVE."""
+        self.assertIsNone(build_openai_rag_verifier(api_key="", load_env=False))
+
+        def _failing_post(*_args: Any, **_kwargs: Any) -> Any:
+            raise TimeoutError("Simulated HTTP timeout")
+
+        failing_verifier = build_openai_rag_verifier(
+            api_key="sk-test-local-only",
+            model="gpt-4o",
+            load_env=False,
+            http_post=_failing_post,
+        )
+        alert = _make_rag_alert(
+            target_ref="finding:502",
+            evidence_to_verify=[
+                {
+                    "axis": "G",
+                    "evidence": (
+                        "La rotation automatique des clés KMS gérées par le client renouvelle le "
+                        "matériel cryptographique chaque année tout en conservant le même KeyId."
+                    ),
+                }
+            ],
+        )
+        result = verify_alert_with_rag(alert, self.kb, llm_verifier=failing_verifier)
+        self.assertEqual(result["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertTrue(
+            any("TimeoutError" in lim for lim in result["verification_limits"])
+        )
 
 if __name__ == "__main__":
     unittest.main()

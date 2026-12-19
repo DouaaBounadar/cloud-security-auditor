@@ -1,0 +1,67 @@
+[
+  {
+    "doc_id": "prowler-iam-no-admin-001",
+    "source_type": "PROWLER_CONTROL",
+    "title": "Prowler Check iam_aws_attached_policy_no_administrative_privileges",
+    "service": "iam",
+    "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+    "section": "Check Definition & Compliance Criteria",
+    "reference": "prowler://checks/aws/iam_aws_attached_policy_no_administrative_privileges",
+    "content": "Le contrôle Prowler iam_aws_attached_policy_no_administrative_privileges vérifie qu'aucune politique IAM gérée par AWS accordant des privilèges administrateur complets ('*:*', telle que AdministratorAccess) n'est attachée à un utilisateur, groupe ou rôle. Un statut FAIL signifie qu'une politique administrative est bien attachée (non conforme).",
+    "tags": [
+      "iam",
+      "administratoraccess",
+      "prowler",
+      "fail",
+      "administrative_privileges"
+    ]
+  },
+  {
+    "doc_id": "prowler-iam-pwd-90d-001",
+    "source_type": "PROWLER_CONTROL",
+    "title": "Prowler Check iam_password_policy_expires_passwords_within_90_days_or_less",
+    "service": "iam",
+    "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less",
+    "section": "Check Definition & Compliance Criteria",
+    "reference": "prowler://checks/aws/iam_password_policy_expires_passwords_within_90_days_or_less",
+    "content": "Le contrôle Prowler iam_password_policy_expires_passwords_within_90_days_or_less vérifie que la politique de mot de passe IAM du compte impose une expiration des mots de passe en 90 jours ou moins (MaxPasswordAge <= 90).",
+    "tags": [
+      "iam",
+      "password_policy",
+      "maxpasswordage",
+      "90_days"
+    ]
+  },
+  {
+    "doc_id": "prowler-iam-pwd-lower-001",
+    "source_type": "PROWLER_CONTROL",
+    "title": "Prowler Check iam_password_policy_lowercase",
+    "service": "iam",
+    "rule_id": "iam_password_policy_lowercase",
+    "section": "Check Definition & Compliance Criteria",
+    "reference": "prowler://checks/aws/iam_password_policy_lowercase",
+    "content": "IAM password policy requires at least one lowercase letter. Le contrôle Prowler iam_password_policy_lowercase vérifie que l'option RequireLowercaseCharacters est activée sur la politique de mot de passe IAM.",
+    "tags": [
+      "iam",
+      "password_policy",
+      "lowercase",
+      "requirelowercasecharacters"
+    ]
+  },
+  {
+    "doc_id": "prowler-iam-pwd-14-001",
+    "source_type": "PROWLER_CONTROL",
+    "title": "Prowler Check iam_password_policy_minimum_length_14",
+    "service": "iam",
+    "rule_id": "iam_password_policy_minimum_length_14",
+    "section": "Check Definition & Compliance Criteria",
+    "reference": "prowler://checks/aws/iam_password_policy_minimum_length_14",
+    "content": "Le contrôle Prowler iam_password_policy_minimum_length_14 vérifie que la politique de mot de passe IAM du compte exige une longueur minimale d'au moins 14 caractères (MinimumPasswordLength >= 14). Ce contrôle ne vérifie pas l'activation du MFA.",
+    "tags": [
+      "iam",
+      "password_policy",
+      "minimum_length_14",
+      "mfa"
+    ]
+  }
+]

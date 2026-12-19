@@ -1,0 +1,16 @@
+[
+  {
+    "doc_id": "nvd-cve-2024-21626",
+    "source_type": "NIST_NVD",
+    "title": "NVD — CVE-2024-21626 runc container breakout",
+    "service": "ecs",
+    "section": "CVE-2024-21626",
+    "reference": "https://nvd.nist.gov/vuln/detail/CVE-2024-21626",
+    "content": "CVE-2024-21626 concerne une vulnérabilité de fuite de descripteur de fichier dans runc permettant une évasion de conteneur vers le système hôte.",
+    "tags": [
+      "cve-2024-21626",
+      "runc",
+      "vulnerability"
+    ]
+  }
+]

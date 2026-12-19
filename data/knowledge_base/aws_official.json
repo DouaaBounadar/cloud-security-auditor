@@ -1,0 +1,134 @@
+[
+  {
+    "doc_id": "aws-iam-admin-policy-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "AWS Managed Policy — AdministratorAccess",
+    "service": "iam",
+    "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+    "section": "AdministratorAccess Permissions",
+    "reference": "https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AdministratorAccess.html",
+    "content": "La politique gérée par AWS arn:aws:iam::aws:policy/AdministratorAccess accorde un accès complet ('Effect': 'Allow', 'Action': '*', 'Resource': '*') à tous les services et ressources AWS. Elle confère des privilèges administrateur complets.",
+    "tags": [
+      "iam",
+      "administratoraccess",
+      "aws-managed",
+      "wildcard",
+      "admin"
+    ]
+  },
+  {
+    "doc_id": "aws-iam-pwd-policy-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "AWS IAM — Account Password Policy Technical Limits",
+    "service": "iam",
+    "rule_id": "iam_password_policy_minimum_length_14",
+    "section": "UpdateAccountPasswordPolicy API",
+    "reference": "https://docs.aws.amazon.com/IAM/latest/APIReference/API_UpdateAccountPasswordPolicy.html",
+    "content": "Techniquement, l'API AWS IAM UpdateAccountPasswordPolicy accepte un paramètre MinimumPasswordLength compris entre 6 et 128 caractères, ainsi que des options facultatives RequireLowercaseCharacters, RequireUppercaseCharacters, RequireNumbers, RequireSymbols, MaxPasswordAge et PasswordReusePrevention.",
+    "tags": [
+      "iam",
+      "password_policy",
+      "minimumpasswordlength",
+      "maxpasswordage"
+    ]
+  },
+  {
+    "doc_id": "aws-s3-pab-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "Amazon S3 Block Public Access — Fonctionnement technique",
+    "service": "s3",
+    "rule_id": "s3_bucket_public_access",
+    "section": "BlockPublicAcls & IgnorePublicAcls",
+    "reference": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html",
+    "content": "Activer BlockPublicAcls bloque uniquement l'ajout de nouvelles ACL publiques lors des requêtes PUT, mais ne supprime pas et n'ignore pas les ACL publiques existantes. Pour ignorer toutes les ACL publiques existantes sur un compartiment S3, l'option IgnorePublicAcls doit être activée.",
+    "tags": [
+      "s3",
+      "blockpublicacls",
+      "ignorepublicacls",
+      "acl",
+      "public_access"
+    ]
+  },
+  {
+    "doc_id": "aws-kms-rot-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "AWS KMS — Rotation automatique des clés KMS",
+    "service": "kms",
+    "rule_id": "kms_cmk_rotation_enabled",
+    "section": "Automatic key rotation",
+    "reference": "https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html",
+    "content": "La rotation automatique des clés KMS gérées par le client renouvelle le matériel cryptographique chaque année tout en conservant le même KeyId et les anciens matériaux pour déchiffrer les données chiffrées antérieurement.",
+    "tags": [
+      "kms",
+      "rotation",
+      "keyid",
+      "cmk"
+    ]
+  },
+  {
+    "doc_id": "aws-ec2-sg-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "Amazon EC2 — Security Groups Stateful Behavior",
+    "service": "ec2",
+    "rule_id": "ec2_securitygroup_allow_ingress_from_internet_to_any_port",
+    "section": "Security Group Rules",
+    "reference": "https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html",
+    "content": "Les Security Groups AWS EC2 sont stateful et n'autorisent que des règles Allow (aucune règle Deny explicite). Une règle ingress avec 0.0.0.0/0 ou ::/0 autorise le trafic entrant depuis tout Internet sur les ports spécifiés.",
+    "tags": [
+      "ec2",
+      "security_group",
+      "stateful",
+      "ingress",
+      "0.0.0.0/0"
+    ]
+  },
+  {
+    "doc_id": "aws-cloudtrail-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "AWS CloudTrail — Multi-Region Trails and Log File Validation",
+    "service": "cloudtrail",
+    "rule_id": "cloudtrail_multi_region_enabled",
+    "section": "Validating CloudTrail Log File Integrity",
+    "reference": "https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-validation-intro.html",
+    "content": "Un trail CloudTrail multi-région enregistre les événements de gestion dans toutes les régions AWS activées. L'option LogFileValidationEnabled génère des fichiers digest signés SHA-256 permettant de vérifier qu'aucun journal n'a été altéré.",
+    "tags": [
+      "cloudtrail",
+      "multi-region",
+      "logfilevalidationenabled",
+      "integrity"
+    ]
+  },
+  {
+    "doc_id": "aws-logs-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "Amazon CloudWatch Logs — Log Group Retention and Encryption",
+    "service": "logs",
+    "rule_id": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+    "section": "Log Group Retention",
+    "reference": "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/Working-with-log-groups-and-streams.html",
+    "content": "Par défaut, les événements d'un Log Group CloudWatch Logs sont conservés indéfiniment tant qu'aucune politique retentionInDays n'est configurée. Un Log Group peut être chiffré avec une clé AWS KMS via kmsKeyId.",
+    "tags": [
+      "logs",
+      "cloudwatch",
+      "retentionindays",
+      "kmskeyid"
+    ]
+  },
+  {
+    "doc_id": "aws-lambda-001",
+    "source_type": "AWS_OFFICIAL",
+    "title": "AWS Lambda — Execution Role and VPC Connectivity",
+    "service": "lambda",
+    "rule_id": "lambda_function_inside_vpc",
+    "section": "Execution Role & Hyperplane ENI",
+    "reference": "https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html",
+    "content": "Chaque fonction AWS Lambda s'exécute avec un rôle IAM d'exécution (Role) qui définit ses permissions AWS. Lorsqu'elle est connectée à un VPC via VpcConfig, Lambda utilise des interfaces Hyperplane ENI partagées pour accéder aux ressources privées.",
+    "tags": [
+      "lambda",
+      "vpc",
+      "role",
+      "hyperplane",
+      "eni"
+    ]
+  }
+]

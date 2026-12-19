@@ -31,9 +31,12 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from agents.agent4_alert_detector import (
     ALERT_CONTRADICTION,
@@ -317,9 +320,47 @@ class KnowledgeBase:
         chunks: Optional[Sequence[DocumentChunk]] = None,
         *,
         min_relevance_score: float = DEFAULT_MIN_RELEVANCE_SCORE,
+        bm25_k1: float = 1.5,
+        bm25_b: float = 0.75,
     ) -> None:
         self._chunks: List[DocumentChunk] = list(chunks or [])
         self.min_relevance_score = float(min_relevance_score)
+        self.bm25_k1 = float(bm25_k1)
+        self.bm25_b = float(bm25_b)
+        self._doc_term_freqs: List[Counter[str]] = []
+        self._doc_lengths: List[int] = []
+        self._doc_freq: Counter[str] = Counter()
+        self._avg_doc_len: float = 0.0
+        self._rebuild_bm25_index()
+
+    def _chunk_indexable_text(self, chunk: DocumentChunk) -> str:
+        return " ".join(
+            part
+            for part in (
+                chunk.title,
+                chunk.content,
+                chunk.section or "",
+                " ".join(chunk.tags),
+            )
+            if part
+        )
+
+    def _rebuild_bm25_index(self) -> None:
+        """Construit l'index inversé BM25 Okapi (TF, DF, longueurs de documents) en mémoire."""
+        self._doc_term_freqs = []
+        self._doc_lengths = []
+        self._doc_freq = Counter()
+        total_len = 0
+        for chunk in self._chunks:
+            terms = _tokenize_list(self._chunk_indexable_text(chunk))
+            tf = Counter(terms)
+            self._doc_term_freqs.append(tf)
+            doc_len = len(terms)
+            self._doc_lengths.append(doc_len)
+            total_len += doc_len
+            for term in tf.keys():
+                self._doc_freq[term] += 1
+        self._avg_doc_len = (total_len / len(self._chunks)) if self._chunks else 0.0
 
     @property
     def chunks(self) -> Tuple[DocumentChunk, ...]:
@@ -327,10 +368,52 @@ class KnowledgeBase:
         return tuple(self._chunks)
 
     def add_chunk(self, chunk: DocumentChunk) -> None:
-        """Ajoute un extrait documentaire validé à la base."""
+        """Ajoute un extrait documentaire validé à la base et met à jour l'index BM25."""
         if not isinstance(chunk, DocumentChunk):
             raise TypeError("chunk doit être une instance de DocumentChunk.")
         self._chunks.append(chunk)
+        self._rebuild_bm25_index()
+
+    @classmethod
+    def from_json_file(
+        cls,
+        file_path: Union[str, Path],
+        *,
+        min_relevance_score: float = DEFAULT_MIN_RELEVANCE_SCORE,
+    ) -> "KnowledgeBase":
+        """Charge une ``KnowledgeBase`` depuis un fichier JSON local (liste d'objets ou ``{"chunks": [...]}``)."""
+        path = Path(file_path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            records = raw.get("chunks") or raw.get("documents") or []
+        elif isinstance(raw, list):
+            records = raw
+        else:
+            records = []
+        return cls.from_dicts(records, min_relevance_score=min_relevance_score)
+
+    @classmethod
+    def from_directory(
+        cls,
+        directory: Union[str, Path],
+        *,
+        min_relevance_score: float = DEFAULT_MIN_RELEVANCE_SCORE,
+    ) -> "KnowledgeBase":
+        """Charge et fusionne tous les fichiers ``*.json`` d'un répertoire local de connaissances."""
+        dir_path = Path(directory)
+        if not dir_path.exists() or not dir_path.is_dir():
+            return cls([], min_relevance_score=min_relevance_score)
+        all_records: List[Mapping[str, Any]] = []
+        for json_file in sorted(dir_path.glob("*.json")):
+            raw = json.loads(json_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                records = raw.get("chunks") or raw.get("documents") or []
+            elif isinstance(raw, list):
+                records = raw
+            else:
+                records = []
+            all_records.extend(r for r in records if isinstance(r, Mapping))
+        return cls.from_dicts(all_records, min_relevance_score=min_relevance_score)
 
     @classmethod
     def from_dicts(
@@ -411,38 +494,54 @@ class KnowledgeBase:
         normalized_rule = _normalize_rule_id(rule_id)
         normalized_service = service.strip().lower() if isinstance(service, str) and service.strip() else None
 
+        n_docs = len(self._chunks)
+        avgdl = self._avg_doc_len if self._avg_doc_len > 0 else 1.0
+        k1 = self.bm25_k1
+        b = self.bm25_b
+
+        # Précalcul de l'IDF BM25 lissé (positif même sur de petites bases) pour les termes de la requête
+        query_idf: Dict[str, float] = {}
+        max_possible_bm25 = 0.0
+        for term in query_tokens:
+            df = self._doc_freq.get(term, 0)
+            idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+            query_idf[term] = idf
+            # Borne supérieure asymptotique par terme lorsque TF -> infini : idf * (k1 + 1)
+            max_possible_bm25 += idf * (k1 + 1.0)
+        if max_possible_bm25 <= 0.0:
+            max_possible_bm25 = 1.0
+
         scored: List[Tuple[DocumentChunk, float]] = []
-        for chunk in self._chunks:
+        for idx, chunk in enumerate(self._chunks):
             if chunk.source_type == SOURCE_NIST_NVD and not allow_nvd:
                 continue
 
-            doc_text = " ".join(
-                part
-                for part in (
-                    chunk.title,
-                    chunk.content,
-                    chunk.section or "",
-                    " ".join(chunk.tags),
-                )
-                if part
-            )
-            doc_tokens = _tokenize(doc_text)
-            if not doc_tokens:
+            tf_map = self._doc_term_freqs[idx]
+            doc_len = self._doc_lengths[idx]
+            if not tf_map or doc_len <= 0:
                 continue
 
-            overlap = query_tokens & doc_tokens
+            overlap = query_tokens & set(tf_map.keys())
             if not overlap:
                 continue
 
-            # Score lexical : couverture de la requête + similarité cosinus binaire
             query_coverage = len(overlap) / len(query_tokens)
-            cosine = len(overlap) / math.sqrt(len(query_tokens) * len(doc_tokens))
-            lexical_score = (0.65 * query_coverage) + (0.35 * cosine)
 
             # Un minimum strict de recouvrement lexical est requis avant tout bonus
             # pour éviter de retenir une source hors sujet du même service.
             if len(overlap) < 2 and query_coverage < 0.34:
                 continue
+
+            # Score BM25 Okapi normalisé dans [0, 1] + pondération de couverture
+            raw_bm25 = 0.0
+            norm_len_factor = 1.0 - b + b * (doc_len / avgdl)
+            for term in overlap:
+                tf = tf_map[term]
+                idf = query_idf[term]
+                raw_bm25 += idf * ((tf * (k1 + 1.0)) / (tf + k1 * norm_len_factor))
+
+            bm25_normalized = min(1.0, raw_bm25 / max_possible_bm25)
+            lexical_score = (0.75 * bm25_normalized) + (0.25 * query_coverage)
 
             metadata_bonus = 0.0
             if normalized_rule and chunk.rule_id:
@@ -1604,6 +1703,110 @@ def _aggregate_claim_verdicts(
     )
 
 
+
+# ---------------------------------------------------------------------------
+# Adaptateur LLM OpenAI injectable (optionnel, zéro appel réseau en test)
+# ---------------------------------------------------------------------------
+
+_OPENAI_RAG_SYSTEM_PROMPT = (
+    "Tu es le vérificateur documentaire RAG d'un auditeur de sécurité AWS. "
+    "Tu dois évaluer chaque affirmation technique fournie UNIQUEMENT à partir des passages "
+    "documentaires fournis dans 'passages'. "
+    "Règles strictes : "
+    "1) Ne cite que des 'doc_id' présents dans 'passages'. "
+    "2) Ne conclus jamais sur l'état réel d'un compte AWS privé. "
+    "3) Ne confonds jamais une recommandation CIS_BENCHMARK ou un contrôle PROWLER_CONTROL "
+    "avec une obligation technique imposée par AWS (AWS_OFFICIAL). "
+    "4) En cas de doute, de sources contradictoires ou d'absence de preuve claire, réponds INCONCLUSIVE. "
+    "Réponds UNIQUEMENT avec un objet JSON valide au format : "
+    '{"claim_evaluations": [{"claim_id": "claim_1", "verdict": "CONFIRMED|REFUTED|INCONCLUSIVE", '
+    '"explanation": "...", "supporting_doc_ids": ["doc_id"], "conflicting_sources": false}]}'
+)
+
+
+def build_openai_rag_verifier(
+    *,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    api_url: str = "https://api.openai.com/v1/chat/completions",
+    timeout: float = 30.0,
+    load_env: bool = True,
+    http_post: Optional[Callable[..., Any]] = None,
+) -> Optional[LLMVerifierCallback]:
+    """Construit un callback ``llm_verifier`` compatible OpenAI (``OPEN_IA_KEY`` / ``OPENAI_API_KEY``).
+
+    Retourne ``None`` si aucune clé API n'est disponible, ce qui permet à
+    ``verify_alert_with_rag()`` / ``verify_agent4_alerts()`` de basculer
+    automatiquement en mode déterministe hors-ligne.
+
+    Le paramètre ``http_post`` permet d'injecter un mock en tests unitaires
+    sans effectuer aucun appel réseau.
+    """
+    if load_env and api_key is None:
+        try:
+            from dotenv import load_dotenv  # type: ignore[import-not-found]
+
+            load_dotenv(override=False)
+        except Exception:
+            pass
+
+    if api_key is not None:
+        resolved_key = api_key.strip()
+    else:
+        resolved_key = (
+            os.getenv("OPEN_IA_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or ""
+        ).strip()
+    if not resolved_key:
+        return None
+
+    resolved_model = (
+        model
+        or os.getenv("OPENAI_MODEL")
+        or os.getenv("model")
+        or "gpt-4o"
+    ).strip().strip('"').strip("'")
+
+    def _verifier(prompt_payload: Dict[str, Any]) -> str:
+        post_fn = http_post
+        if post_fn is None:
+            import requests  # type: ignore[import-untyped]
+
+            post_fn = requests.post
+
+        headers = {
+            "Authorization": f"Bearer {resolved_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": resolved_model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _OPENAI_RAG_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": json.dumps(prompt_payload, ensure_ascii=False),
+                },
+            ],
+        }
+        response = post_fn(api_url, headers=headers, json=body, timeout=timeout)
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        data = response.json()
+        choices = data.get("choices") if isinstance(data, Mapping) else None
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("Réponse OpenAI sans champ 'choices'.")
+        message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Réponse OpenAI sans contenu textuel.")
+        return content
+
+    return _verifier
+
+
 # ---------------------------------------------------------------------------
 # Fonctions utilitaires internes
 # ---------------------------------------------------------------------------
@@ -1704,19 +1907,24 @@ def _strip_accents(text: str) -> str:
     return text.translate(translations)
 
 
-def _tokenize(text: str) -> Set[str]:
-    """Découpe un texte en lemmes simplifiés FR/EN pour le calcul de recouvrement lexical."""
+def _tokenize_list(text: str) -> List[str]:
+    """Découpe un texte en liste ordonnée de lemmes simplifiés FR/EN (préserve les fréquences TF pour BM25)."""
     normalized = _strip_accents(text.lower())
     raw_tokens = re.findall(r"[a-z0-9_]{2,}", normalized)
-    tokens: Set[str] = set()
+    tokens: List[str] = []
     for tok in raw_tokens:
         if tok in _STOPWORDS:
             continue
         # Normalisation légère des pluriels simples pour améliorer l'appariement FR/EN
         stem = tok.rstrip("s") if len(tok) > 4 and tok.endswith("s") else tok
         if stem and stem not in _STOPWORDS:
-            tokens.add(stem)
+            tokens.append(stem)
     return tokens
+
+
+def _tokenize(text: str) -> Set[str]:
+    """Découpe un texte en ensemble de lemmes simplifiés FR/EN."""
+    return set(_tokenize_list(text))
 
 
 def _optional_clean_str(value: Any) -> Optional[str]:

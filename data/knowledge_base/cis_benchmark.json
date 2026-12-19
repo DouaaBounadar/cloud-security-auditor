@@ -1,0 +1,34 @@
+[
+  {
+    "doc_id": "cis-aws-iam-1.8",
+    "source_type": "CIS_BENCHMARK",
+    "title": "CIS AWS Foundations Benchmark v3.0 — Control 1.8",
+    "service": "iam",
+    "rule_id": "iam_password_policy_minimum_length_14",
+    "section": "1.8 Ensure IAM password policy requires minimum length of 14 or greater",
+    "reference": "cis://aws-foundations-v3.0/1.8",
+    "content": "Recommandation CIS : configurer la politique de mot de passe IAM avec une longueur minimale recommandée de 14 caractères ou plus. Il s'agit d'une bonne pratique normative de sécurité et non d'une contrainte imposée par AWS.",
+    "tags": [
+      "cis",
+      "iam",
+      "password_policy",
+      "14"
+    ]
+  },
+  {
+    "doc_id": "cis-aws-iam-1.16",
+    "source_type": "CIS_BENCHMARK",
+    "title": "CIS AWS Foundations Benchmark v3.0 — Control 1.16",
+    "service": "iam",
+    "rule_id": "iam_aws_attached_policy_no_administrative_privileges",
+    "section": "1.16 Ensure IAM policies that allow full '*:*' administrative privileges are not attached",
+    "reference": "cis://aws-foundations-v3.0/1.16",
+    "content": "Recommandation CIS : appliquer le principe du moindre privilège en évitant d'attacher des politiques IAM accordant '*:*' (telles que AdministratorAccess) aux utilisateurs, rôles ou groupes.",
+    "tags": [
+      "cis",
+      "iam",
+      "least_privilege",
+      "administratoraccess"
+    ]
+  }
+]
