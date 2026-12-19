@@ -96,8 +96,15 @@ AGENT1_COLLECTOR_CAPABILITIES: Dict[str, Dict[str, Any]] = {
             "list_users",
             "list_roles",
             "list_groups",
+            # Limite connue d'Agent 1 (non modifié) : list_policies() est appelé avec
+            # Scope="Local". Les politiques gérées par AWS (arn:aws:iam::aws:policy/...)
+            # ne sont donc pas collectées par l'implémentation actuelle d'Agent 1.
             "list_policies",
             "get_account_password_policy",
+        ),
+        "known_limitations": (
+            "list_policies utilise Scope='Local' dans Agent 1 : les politiques gérées par AWS "
+            "(ex. arn:aws:iam::aws:policy/AdministratorAccess) ne sont pas collectées.",
         ),
         "iam_permissions": (
             "iam:ListUsers",
@@ -399,12 +406,23 @@ _EMPTY_MARKERS = frozenset(
 _SCORE_ADJUSTMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:ajustement|correction|plafonnement|recalcul|modification|bridage|normalisation)\b"
-        r".*\bscore\s*[gei]\b",
+        r".*\b(?:score|note)\s*[gei]\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bscore\s*[gei]\b.*"
-        r"\b(?:ajust[eé]|corrig[eé]|plafonn[eé]|modifi[eé]|recalcul[eé]|ramen[eé]|abaiss[eé]|rehauss[eé]|born[eé])e?s?\b",
+        r"\b(?:score|note)\s*[gei]\b.*"
+        r"(?:\b(?:ajust[eé]|corrig[eé]|plafonn[eé]|modifi[eé]|recalcul[eé]|ramen[eé]|abaiss[eé]|rehauss[eé]|born[eé]|arrondi[e]?)e?s?\b|"
+        r"remplac[eé]e?\s+par\s+le\s+fallback|invalide\s+ou\s+absente)",
+        re.IGNORECASE,
+    ),
+    # Formulation exacte d'Agent 3 (_validate_and_clamp_gei) lors du plancher Prowler :
+    # "Le G proposé (3.0) est inférieur au plancher associé à la sévérité Prowler CRITICAL. G ajusté à 4."
+    re.compile(
+        r"\ble\s+[gei]\s+propos[eé]\b.*\bplancher\s+associ[eé]\s+[àa]\s+la\s+s[eé]v[eé]rit[eé]\s+prowler\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b[gei]\s+ajust[eé]\s+[àa]\s+\d+(?:\.\d+)?\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -412,7 +430,7 @@ _SCORE_ADJUSTMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"^\s*\[?(?:validation|warning|avertissement)\s*(?:python)?\]?\s*[:\-]\s*.*\bscore\s*[gei]?\b",
+        r"^\s*\[?(?:validation|warning|avertissement)\s*(?:python)?\]?\s*[:\-]\s*.*\b(?:score|note)\s*[gei]?\b",
         re.IGNORECASE,
     ),
 )
@@ -479,7 +497,7 @@ _MISSING_INFO_PATTERNS: Tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:absente?s?|manquante?s?|absence|pas\s+de|aucune?|missing|no|lack\s+of)\b.*\bboto3\b",
+        r"\b(?:absente?s?|manquante?s?|absence|faute\s+de|sans|pas\s+de|aucune?|missing|no|lack\s+of)\b.*\bboto3\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -509,11 +527,23 @@ _MISSING_INFO_PATTERNS: Tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:manque\s+de\s+donn[eé]es|absence\s+de\s+donn[eé]es|"
+        r"\b(?:manque\s+de\s+donn[eé]es|absence\s+de\s+donn[eé]es|faute\s+de\s+donn[eé]es|"
         r"missing\s+(?:technical\s+|aws\s+|network\s+|iam\s+)?(?:data|configuration|metadata|context)|"
         r"access\s*denied|accessdenied(?:exception)?|unauthorizedoperation|"
         r"permissions?\s+(?:aws\s+|iam\s+)?insuffisantes?|"
         r"acc[eè]s\s+refus[eé])\b",
+        re.IGNORECASE,
+    ),
+    # Messages exacts produits par _prepare_context() dans Agent 3 :
+    # - "Aucune ressource Boto3 ne correspond à '...'."
+    # - "Identifiant de ressource absent dans l'événement."
+    # - "Description détaillée du finding absente."
+    # - "Détails de la modification (diff) absents ou invalides."
+    re.compile(
+        r"(?:aucune\s+ressource\s+boto3\s+ne\s+correspond\s+[àa]|"
+        r"identifiant\s+de\s+ressource\s+absent\s+dans\s+l'[eé]v[eé]nement|"
+        r"description\s+d[eé]taill[eé]e\s+du\s+finding\s+absente|"
+        r"d[eé]tails\s+de\s+la\s+modification\s*\(diff\)\s+absents\s+ou\s+invalides)",
         re.IGNORECASE,
     ),
 )
@@ -546,6 +576,53 @@ _CONTROL_MISINTERPRETATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
         r"interpr[eé]tation\s+erron[eé]e\s+du\s+contr[oô]le|"
         r"control\s+misinterpretation|"
         r"mismatch\s+with\s+control\s+definition)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Motifs prudents détectant que le LLM d'Agent 3 qualifie une configuration de conforme / positive / sécurisée
+# (utilisés UNIQUEMENT en croisement avec un control_context négatif ou un status_detail d'échec contraire).
+_LLM_COMPLIANT_INTERPRETATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:"
+        r"positive\s+security\s+(?:measure|practice|posture|configuration)|"
+        r"aligns\s+with\s+best\s+practices(?:\s+for\s+least\s+privilege)?|"
+        r"avoids\s+full\s+administrative\s+privileges|"
+        r"does\s+not\s+(?:grant|allow)\s+(?:full\s+administrative|\*:\*)|"
+        r"configuration\s+(?:est\s+)?(?:conforme|s[eé]curis[eé]e|correcte|bonne\s+pratique)|"
+        r"mesure\s+de\s+s[eé]curit[eé]\s+positive|"
+        r"respecte\s+(?:la\s+r[eè]gle|le\s+moindre\s+privil[eè]ge|les\s+bonnes\s+pratiques)|"
+        r"n'accorde\s+pas\s+de\s+privil[eè]ges\s+administrateur"
+        r")\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Motifs indiquant que le titre/la règle Prowler exprime l'absence d'un état dangereux ("no ...", "does not allow ...")
+_PROWLER_PROHIBITION_RULE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:\bno_[a-z0-9_]+|"
+        r"\bdoes\s+not\s+(?:allow|grant|permit|expose|have)|"
+        r"\bdo\s+not\s+(?:allow|grant|permit|expose|have)|"
+        r"\bno\s+administrative\s+privileges\b|"
+        r"\bne\s+(?:doit\s+pas|permet\s+pas|autorise\s+pas)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+# Motifs indiquant dans status_detail une non-conformité factuelle opposée à une lecture positive
+_STATUS_DETAIL_VIOLATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:"
+        r"provides?\s+full\s+administrative\s+privileges|"
+        r"grants?\s+(?:full\s+)?admin(?:istrative)?\s+privileges|"
+        r"allows?\s+['\"]?\*:\*['\"]?|"
+        r"is\s+publicly\s+(?:accessible|exposed)|"
+        r"does\s+not\s+(?:enforce|require|have|enable)|"
+        r"is\s+not\s+(?:enabled|encrypted|configured|compliant)|"
+        r"accorde\s+des\s+privil[eè]ges\s+administrateur|"
+        r"n'est\s+pas\s+(?:activ[eé]|chiffr[eé]|conforme)"
+        r")\b",
         re.IGNORECASE,
     ),
 )
@@ -600,7 +677,17 @@ def _analyze_single_assessment(
     target_ref = _safe_optional_str(assessment.get("target_ref"))
 
     raw_factors = assessment.get("factors")
-    factors: Dict[str, Any] = raw_factors if isinstance(raw_factors, dict) else {}
+    factors: Dict[str, Any] = dict(raw_factors) if isinstance(raw_factors, dict) else {}
+
+    target_type = _safe_optional_str(
+        assessment.get("target_type") or factors.get("target_type")
+    )
+    if target_type and "target_type" not in factors:
+        factors["target_type"] = target_type
+
+    top_resource_type = _safe_optional_str(assessment.get("resource_type"))
+    if top_resource_type and "resource_type" not in factors:
+        factors["resource_type"] = top_resource_type
 
     resource_id = _safe_optional_str(
         factors.get("resource_id")
@@ -665,19 +752,33 @@ def _compute_assessment_outcome(
     """Détermine le statut global de l'assessment indépendamment du statut individuel des alertes.
 
     - Aucune alerte -> ``VALIDATED`` (aucun RAG ni collecte complémentaire).
-    - Au moins une alerte non résoluble par collecte automatique
-      (``UNVERIFIABLE_TECHNICAL`` ou ``HUMAN_REVIEW_REQUIRED``) -> ``INCONCLUSIVE``.
-    - Sinon (alertes en attente de RAG ou de collecte ciblée Agent 1)
-      -> ``PENDING_VERIFICATION``.
+    - Si au moins une vérification automatisée est encore en attente
+      (``PENDING_COLLECTION`` vers Agent 1 ou ``PENDING_RAG`` vers le RAG)
+      -> ``PENDING_VERIFICATION``, tout en préservant intégralement
+      ``requires_human_review`` et ``inconclusive_reasons`` si d'autres alertes
+      de la même évaluation nécessitent déjà une revue humaine ou signalent un
+      blocage technique.
+    - Une fois qu'aucune action automatisée n'est en attente, si au moins une
+      alerte est ``UNVERIFIABLE_TECHNICAL`` ou ``HUMAN_REVIEW_REQUIRED``
+      -> ``INCONCLUSIVE``.
     """
     if not alerts:
         return ASSESSMENT_STATUS_VALIDATED, [], False
 
     inconclusive_reasons: List[str] = []
     requires_human_review = False
+    has_pending_automated = False
 
     for alert in alerts:
         a_status = alert.get("alert_status")
+        a_route = alert.get("verification_route")
+
+        if a_status in (ALERT_STATUS_PENDING_COLLECTION, ALERT_STATUS_PENDING_RAG) or (
+            a_route in (ROUTE_AGENT1_COLLECTION, ROUTE_RAG)
+            and bool(alert.get("verification_required", True))
+        ):
+            has_pending_automated = True
+
         if a_status in (
             ALERT_STATUS_UNVERIFIABLE_TECHNICAL,
             ALERT_STATUS_HUMAN_REVIEW_REQUIRED,
@@ -691,6 +792,11 @@ def _compute_assessment_outcome(
                 alert.get("human_review_required")
             ):
                 requires_human_review = True
+        elif bool(alert.get("human_review_required")):
+            requires_human_review = True
+
+    if has_pending_automated:
+        return ASSESSMENT_STATUS_PENDING_VERIFICATION, inconclusive_reasons, requires_human_review
 
     if inconclusive_reasons:
         return ASSESSMENT_STATUS_INCONCLUSIVE, inconclusive_reasons, requires_human_review
@@ -820,6 +926,163 @@ def _detect_unsupported_evidence(
     return alerts
 
 
+def _extract_llm_claim_from_mismatch(
+    mismatch_message: str,
+    control_name: Optional[str],
+    llm_summary: Optional[str],
+) -> Optional[str]:
+    """Extrait l'hypothèse erronée attribuée au LLM depuis un constat de mauvaise interprétation.
+
+    Lorsque ``mismatch_message`` est un méta-constat de type :
+    ``"Le LLM interprète le contrôle comme X alors que la définition Prowler porte sur Y"``
+    (ou ``"The LLM interprets the control as X whereas..."``), retourne une affirmation
+    directe portant sur le contrôle (``"Le contrôle <control_name> vérifie X."``) afin que
+    le module RAG évalue la proposition du LLM face à la documentation officielle (qui la
+    réfutera), au lieu de confirmer la phrase décrivant l'erreur.
+
+    Si ``mismatch_message`` est déjà une affirmation directe sur le contrôle (sans marqueur
+    méta de mauvaise interprétation), retourne ``None`` pour laisser l'énoncé tel quel.
+    """
+    ctrl_label = control_name or "Prowler"
+
+    fr_match = re.search(
+        r"\b(?:le\s+llm|l'[eé]valuation|la\s+proposition)\s+"
+        r"(?:interpr[eè]te(?:\s+[àa]\s+tort)?|confond|consid[eè]re|traite)\s+"
+        r"(?:le\s+contr[oô]le(?:\s+[^\s]+)?\s+)?(?:comme\s+)?(?:une\s+v[eé]rification\s+(?:de\s+l'|du\s+|de\s+|d')?)?"
+        r"(.+?)\s+(?:alors\s+que|tandis\s+que|au\s+lieu\s+de|contrairement\s+[àa])\b",
+        mismatch_message,
+        flags=re.IGNORECASE,
+    )
+    if fr_match:
+        wrong_topic = fr_match.group(1).strip(" .,:;'\"")
+        if wrong_topic:
+            prefix = "l'" if re.match(r"^[aeiouyéèêàâîïôûh]", wrong_topic, re.IGNORECASE) else ""
+            if re.match(r"^(?:le|la|les|l'|un|une|des)\b", wrong_topic, re.IGNORECASE):
+                prefix = ""
+            return f"Le contrôle Prowler {ctrl_label} vérifie {prefix}{wrong_topic}."
+
+    en_match = re.search(
+        r"\b(?:the\s+llm|llm|proposal)\s+"
+        r"(?:misinterprets|interprets|treats|considers)\s+"
+        r"(?:the\s+(?:control|check)(?:\s+[^\s]+)?\s+)?as\s+(?:checking\s+|verifying\s+|a\s+check\s+for\s+)?"
+        r"(.+?)\s+(?:whereas|while|instead\s+of|contrary\s+to)\b",
+        mismatch_message,
+        flags=re.IGNORECASE,
+    )
+    if en_match:
+        wrong_topic = en_match.group(1).strip(" .,:;'\"")
+        if wrong_topic:
+            return f"Prowler check {ctrl_label} verifies {wrong_topic}."
+
+    if re.search(
+        r"\b(?:mauvaise\s+interpr[eé]tation|interpr[eé]tation\s+erron[eé]e|interpr[eè]te\s+[àa]\s+tort|"
+        r"control\s+misinterpretation|misinterprets)\b",
+        mismatch_message,
+        flags=re.IGNORECASE,
+    ):
+        if llm_summary and not _is_empty_or_neutral(llm_summary):
+            return llm_summary
+
+    return None
+
+
+def _detect_contextual_control_misinterpretation(
+    *,
+    rule_id: Optional[str],
+    control_name: Optional[str],
+    control_ctx: Mapping[str, Any],
+    factors: Mapping[str, Any],
+    llm_proposal: Mapping[str, Any],
+) -> List[Tuple[str, str]]:
+    """Détecte prudemment une contradiction réelle entre ``llm_proposal`` et ``control_context``.
+
+    Règles de prudence strictes :
+    - Un statut ``FAIL`` (ou la seule présence de ``control_context``) ne déclenche JAMAIS
+      automatiquement d'alerte ``CONTROL_MISINTERPRETATION``.
+    - L'alerte n'est émise que lorsqu'il existe une preuve textuelle croisée montrant que le LLM
+      interprète l'objectif normatif du contrôle Prowler (``title`` / ``check_id``) à contresens
+      de l'échec constaté :
+      Cas 1 : ``status_detail`` établit explicitement une violation technique (ex. privilèges
+      administrateur complets ``*:*``, ressource non chiffrée/publique), tandis que le LLM
+      affirme dans ses justifications ou son résumé que la ressource évite ce risque ou constitue
+      une mesure de sécurité conforme/positive.
+      Cas 2 : Le contrôle Prowler est une règle d'interdiction (``no_...`` / ``does not allow ...``
+      dans ``title`` ou ``rule_id``), le LLM cite le ``title`` comme constat réel positif ET
+      déclare lui-même une contradiction entre la sévérité d'échec Prowler et cette lecture positive
+      (cas typique ``finding:4`` du ``run1`` où le LLM confond ``title`` attendu et ``status_detail`` observé).
+
+    Returns:
+        Liste de paires ``(mismatch_description, llm_claim_to_verify)``.
+    """
+    target_type = (_safe_optional_str(factors.get("target_type")) or "FINDING").upper()
+    if target_type == "DRIFT":
+        return []
+
+    title = _safe_optional_str(control_ctx.get("title")) or ""
+    description = _safe_optional_str(control_ctx.get("description") or control_ctx.get("definition")) or ""
+    status_detail = _safe_optional_str(control_ctx.get("status_detail")) or ""
+    ctrl_label = control_name or rule_id or "inconnu"
+
+    llm_statements: List[str] = []
+    for axis in AXES_GEI:
+        axis_block = llm_proposal.get(axis)
+        if isinstance(axis_block, Mapping):
+            justif = _safe_optional_str(axis_block.get("justification"))
+            if justif:
+                llm_statements.append(justif)
+    global_summary = _safe_optional_str(llm_proposal.get("global_summary"))
+    if global_summary:
+        llm_statements.append(global_summary)
+
+    if not llm_statements:
+        return []
+
+    compliant_claims = [
+        stmt for stmt in llm_statements if _matches_any(stmt, _LLM_COMPLIANT_INTERPRETATION_PATTERNS)
+    ]
+    if not compliant_claims:
+        return []
+
+    primary_llm_claim = compliant_claims[0]
+
+    # Cas 1 : contradiction directe entre status_detail (violation explicite) et l'affirmation
+    # de conformité / mesure positive avancée par le LLM.
+
+    # Cas 1 : contradiction directe entre status_detail (violation explicite) et l'affirmation
+    # de conformité / mesure positive avancée par le LLM.
+    if status_detail and _matches_any(status_detail, _STATUS_DETAIL_VIOLATION_PATTERNS):
+        mismatch_desc = (
+            f"Incohérence entre l'interprétation du LLM et le contrôle Prowler '{ctrl_label}' : "
+            f"le LLM présente la configuration comme conforme ou positive "
+            f"(\"{primary_llm_claim}\") "
+            f"alors que le constat du contrôle en échec indique "
+            f"\"{status_detail}\"."
+        )
+        return [(mismatch_desc, primary_llm_claim)]
+
+    # Cas 2 : règle d'interdiction Prowler ("no_..." / "does not allow...")
+    # dont le LLM interprète le titre normatif comme un état réellement sécurisé.
+    rule_and_title = f"{rule_id or ''} {title} {description}".strip()
+    is_prohibition_rule = _matches_any(rule_and_title, _PROWLER_PROHIBITION_RULE_PATTERNS)
+    llm_contradictions = _normalize_text_list(llm_proposal.get("contradictions"))
+    has_severity_vs_positive_confusion = any(
+        _matches_any(c, _LLM_COMPLIANT_INTERPRETATION_PATTERNS)
+        or bool(re.search(r"\b(?:positive\s+security|does\s+not\s+allow|bonne\s+pratique)\b", c, re.IGNORECASE))
+        for c in llm_contradictions
+    )
+
+    if is_prohibition_rule and has_severity_vs_positive_confusion:
+        mismatch_desc = (
+            f"Mauvaise interprétation probable du contrôle Prowler '{ctrl_label}' : "
+            "pour un finding Prowler en échec (FAIL), le titre décrit la règle attendue et non "
+            "l'état observé, mais le LLM conclut que la configuration est positive "
+            f"(\"{primary_llm_claim}\")."
+        )
+        return [(mismatch_desc, primary_llm_claim)]
+
+    return []
+
+
 def _detect_control_misinterpretation(
     target_ref: Optional[str],
     resource_id: Optional[str],
@@ -827,7 +1090,7 @@ def _detect_control_misinterpretation(
     factors: Dict[str, Any],
     llm_proposal: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
-    """Cas C — Détecte une mauvaise interprétation explicite d'un contrôle Prowler (-> RAG)."""
+    """Cas C — Détecte une mauvaise interprétation d'un contrôle Prowler (-> RAG)."""
     control_ctx_raw = (
         factors.get("control_context")
         or factors.get("prowler_control")
@@ -848,19 +1111,40 @@ def _detect_control_misinterpretation(
         or rule_id
     )
 
-    explicit_messages: List[str] = []
-    explicit_messages.extend(_normalize_text_list(factors.get("control_misinterpretations")))
+    llm_summary = _safe_optional_str(llm_proposal.get("global_summary"))
+    detected_mismatches: List[Tuple[str, Optional[str]]] = []
+
+    for msg in _normalize_text_list(factors.get("control_misinterpretations")):
+        detected_mismatches.append(
+            (msg, _extract_llm_claim_from_mismatch(msg, control_name, llm_summary))
+        )
 
     for note in _normalize_text_list(factors.get("validation_notes")):
         if _matches_any(note, _CONTROL_MISINTERPRETATION_PATTERNS):
-            explicit_messages.append(note)
+            detected_mismatches.append(
+                (note, _extract_llm_claim_from_mismatch(note, control_name, llm_summary))
+            )
+
+    if not detected_mismatches:
+        for ctx_msg, ctx_llm_claim in _detect_contextual_control_misinterpretation(
+            rule_id=rule_id,
+            control_name=control_name,
+            control_ctx=control_ctx,
+            factors=factors,
+            llm_proposal=llm_proposal,
+        ):
+            detected_mismatches.append((ctx_msg, ctx_llm_claim))
 
     alerts: List[Dict[str, Any]] = []
     seen_keys: set[str] = set()
 
-    llm_summary = _safe_optional_str(llm_proposal.get("global_summary"))
+    control_definition = (
+        control_ctx.get("description")
+        or control_ctx.get("definition")
+        or control_ctx.get("title")
+    )
 
-    for message in explicit_messages:
+    for message, extracted_llm_claim in detected_mismatches:
         if _is_empty_or_neutral(message):
             continue
 
@@ -869,16 +1153,19 @@ def _detect_control_misinterpretation(
             continue
         seen_keys.add(norm_key)
 
-        elements_to_verify: List[Dict[str, Any]] = [
-            {
-                "control_id": rule_id,
-                "control_name": control_name,
-                "reported_mismatch": message,
-                "control_definition": control_ctx.get("description")
-                or control_ctx.get("definition"),
-                "llm_global_summary": llm_summary,
-            }
-        ]
+        element_entry: Dict[str, Any] = {
+            "control_id": rule_id,
+            "control_name": control_name,
+            "reported_mismatch": message,
+            "control_definition": control_definition,
+            "control_title": control_ctx.get("title"),
+            "control_status_detail": control_ctx.get("status_detail"),
+            "llm_global_summary": llm_summary,
+        }
+        if extracted_llm_claim:
+            element_entry["llm_claim"] = extracted_llm_claim
+
+        elements_to_verify: List[Dict[str, Any]] = [element_entry]
 
         alert_id = _build_stable_alert_id(
             target_ref=target_ref,
@@ -919,6 +1206,7 @@ def _detect_insufficient_information(
     raw_messages: List[str] = []
     raw_messages.extend(_normalize_text_list(llm_proposal.get("uncertainties")))
     raw_messages.extend(_normalize_text_list(factors.get("uncertainties")))
+    raw_messages.extend(_normalize_text_list(factors.get("missing_data")))
     raw_messages.extend(_normalize_text_list(factors.get("missing_information")))
 
     for note in _normalize_text_list(factors.get("validation_notes")):
@@ -986,6 +1274,11 @@ def _detect_insufficient_information(
                 grouped_req["permission_constraints"] = dict(
                     grouped_req["permission_constraints"]
                 )
+                if isinstance(grouped_req.get("run_cartography_args"), dict):
+                    grouped_req["run_cartography_args"] = {
+                        k: (list(v) if isinstance(v, list) else v)
+                        for k, v in grouped_req["run_cartography_args"].items()
+                    }
         else:
             entry = grouped_entries[group_key]
             if message not in entry["descriptions"]:
@@ -1035,6 +1328,12 @@ def _detect_insufficient_information(
                         if b
                     ]
                     existing_perms["verification_basis"] = ", ".join(dict.fromkeys(bases))
+
+                if req.get("known_collector_limitations"):
+                    existing_limits = list(existing_req.get("known_collector_limitations", []))
+                    existing_req["known_collector_limitations"] = list(
+                        dict.fromkeys(existing_limits + list(req["known_collector_limitations"]))
+                    )
 
     alerts: List[Dict[str, Any]] = []
     for entry in grouped_entries.values():
@@ -1225,6 +1524,57 @@ def _evaluate_agent1_collection_feasibility(
             ),
         }
 
+    # 3-bis. Données internes à Agent 2 (diff de DRIFT ou description Prowler manquants)
+    # qu'un nouveau scan Boto3 d'Agent 1 ne peut pas reconstituer.
+    if re.search(
+        r"(?:description\s+d[eé]taill[eé]e\s+du\s+finding\s+absente|"
+        r"d[eé]tails\s+de\s+la\s+modification\s*\(diff\)\s+absents\s+ou\s+invalides)",
+        message,
+        flags=re.IGNORECASE,
+    ):
+        return {
+            "service": service,
+            "verification_route": ROUTE_HUMAN_REVIEW,
+            "alert_status": ALERT_STATUS_HUMAN_REVIEW_REQUIRED,
+            "recommended_action": ACTION_MARK_INCONCLUSIVE_MANUAL_REVIEW,
+            "verification_required": True,
+            "human_review_required": True,
+            "missing_information": [message],
+            "collection_request": None,
+            "inconclusive_reason": (
+                f"Donnée d'analyse Agent 2 manquante ou invalide ({message}) : "
+                "une collecte Boto3 d'Agent 1 ne peut pas reconstituer un export Prowler "
+                "incomplet ni l'historique de diff d'une baseline ; vérification humaine requise."
+            ),
+        }
+
+    # 3-ter. Limite structurelle d'Agent 1 sur les politiques IAM gérées par AWS :
+    # _collect_iam_resources() appelle list_policies(Scope="Local"). Relancer Agent 1
+    # sur 'iam' ne collectera jamais arn:aws:iam::aws:policy/... -> revue humaine directe.
+    is_aws_managed_policy = (
+        service == "iam"
+        and "list_policies" in inferred_specs["operations"]
+        and isinstance(resource_id, str)
+        and resource_id.strip().lower().startswith("arn:aws:iam::aws:policy/")
+    )
+    if is_aws_managed_policy:
+        aws_managed_policy_limit = (
+            "Limite connue d'Agent 1 (non modifié) : list_policies() utilise Scope='Local', "
+            f"donc la politique gérée par AWS '{resource_id.strip()}' n'est pas collectée ; "
+            "vérification humaine requise."
+        )
+        return {
+            "service": service,
+            "verification_route": ROUTE_HUMAN_REVIEW,
+            "alert_status": ALERT_STATUS_HUMAN_REVIEW_REQUIRED,
+            "recommended_action": ACTION_MARK_INCONCLUSIVE_MANUAL_REVIEW,
+            "verification_required": True,
+            "human_review_required": True,
+            "missing_information": missing_items,
+            "collection_request": None,
+            "inconclusive_reason": aws_managed_policy_limit,
+        }
+
     # Vérification de la région si le collecteur d'Agent 1 est régional
     capability = AGENT1_COLLECTOR_CAPABILITIES[service]
     target_region = _resolve_target_region(resource_id, factors, collection_ctx)
@@ -1241,6 +1591,30 @@ def _evaluate_agent1_collection_feasibility(
             "inconclusive_reason": (
                 f"Aucune région AWS n'est configurée pour le collecteur régional '{service}'."
             ),
+        }
+
+    # 3-quater. Détection d'une collecte déjà exécutée avec succès (COMPLETED) dans le même run
+    # sur le même service et la même région alors que la ressource est explicitement absente
+    # du snapshot ("Aucune ressource Boto3 ne correspond à...") -> évite une boucle infinie.
+    already_scanned_reason = _check_already_scanned_but_missing(
+        service=service,
+        is_regional=bool(capability["regional"]),
+        target_region=target_region,
+        operations=inferred_specs["operations"],
+        message=message,
+        collection_ctx=collection_ctx,
+    )
+    if already_scanned_reason is not None:
+        return {
+            "service": service,
+            "verification_route": ROUTE_HUMAN_REVIEW,
+            "alert_status": ALERT_STATUS_HUMAN_REVIEW_REQUIRED,
+            "recommended_action": ACTION_MARK_INCONCLUSIVE_MANUAL_REVIEW,
+            "verification_required": True,
+            "human_review_required": True,
+            "missing_information": missing_items,
+            "collection_request": None,
+            "inconclusive_reason": already_scanned_reason,
         }
 
     # 4. Vérification STRICTE des permissions : ne jamais présumer qu'une permission est disponible
@@ -1270,12 +1644,21 @@ def _evaluate_agent1_collection_feasibility(
             ),
         }
 
-    # Situation 1 validée : collecte complémentaire ciblée par Agent 1 possible
+    # Situation 1 validée : collecte complémentaire par Agent 1 possible.
+    # Aligné sur la signature réelle de run_cartography(services=..., regions=...) d'Agent 1
+    # tout en précisant target_resource pour le filtrage post-collecte.
     target_resource = resource_id or "account-password-policy"
+    cartography_regions = (
+        [target_region] if capability["regional"] and target_region else None
+    )
     collection_request: Dict[str, Any] = {
         "target_resource": target_resource,
         "aws_service": service,
         "region": target_region,
+        "run_cartography_args": {
+            "services": [service],
+            "regions": cartography_regions,
+        },
         "boto3_operations": list(inferred_specs["operations"]),
         "requested_information": list(missing_items),
         "expected_properties": list(inferred_specs["properties"]),
@@ -1285,7 +1668,7 @@ def _evaluate_agent1_collection_feasibility(
             "permissions_verified": True,
             "verification_basis": perm_evidence,
         },
-        "scope": "TARGETED_RESOURCE_ONLY",
+        "scope": "TARGETED_SERVICE_AND_REGION",
         "full_inventory_rescan": False,
         "next_step_after_collection": "AGENT3_REEVALUATION",
     }
@@ -1605,6 +1988,9 @@ def _are_permissions_explicitly_confirmed(
             }
             if all(req_op in completed_ops for req_op in operations):
                 return True, f"service_statuses.{service}.operations COMPLETED"
+            # Si une liste d'opérations explicite est présente et ne confirme pas toutes
+            # les opérations requises, ne jamais retomber sur svc_status == "COMPLETED".
+            return False, ""
 
         svc_status = (_safe_optional_str(svc_record.get("status")) or "").upper()
         if svc_status == "COMPLETED":
@@ -1615,52 +2001,123 @@ def _are_permissions_explicitly_confirmed(
     return False, ""
 
 
-def _infer_aws_service(
+def _check_already_scanned_but_missing(
+    *,
+    service: str,
+    is_regional: bool,
+    target_region: Optional[str],
+    operations: Sequence[str],
+    message: str,
+    collection_ctx: Dict[str, Any],
+) -> Optional[str]:
+    """Détecte si Agent 1 a déjà scanné avec succès ce service/région alors que la ressource reste introuvable.
+
+    Ne déclenche un blocage vers ``HUMAN_REVIEW`` que lorsque :
+    1. Le message signale explicitement que la ressource entière n'a pas été trouvée
+       dans le snapshot Boto3 d'Agent 1 (ex. ``"Aucune ressource Boto3 ne correspond à '...'"``) ;
+    2. ``scan_metadata`` est renseigné pour ce run (indiquant un vrai contexte de run Agent 1/Agent 3) ;
+    3. Le collecteur ``service`` est déjà ``COMPLETED`` (y compris les opérations requises) ;
+    4. Pour un service régional, ``target_region`` fait déjà partie des régions effectivement
+       scannées dans ``scan_metadata["regions"]`` (ou ``scan_metadata["region"]``). Si la
+       ressource se trouve dans une région non encore scannée (ex. ``us-east-1`` alors que
+       seul ``eu-west-3`` a été scanné), retourne ``None`` pour autoriser la collecte sur
+       cette nouvelle région.
+    """
+    is_whole_resource_not_found = bool(
+        re.search(
+            r"(?:aucune\s+ressource\s+boto3\s+ne\s+correspond\s+[àa]|"
+            r"absente?s?\s+du\s+snapshot\s+boto3|"
+            r"ressource\s+boto3\s+introuvable)",
+            message,
+            flags=re.IGNORECASE,
+        )
+    )
+    if not is_whole_resource_not_found:
+        return None
+
+    scan_meta = collection_ctx.get("scan_metadata")
+    if not isinstance(scan_meta, dict) or not scan_meta:
+        return None
+
+    svc_record = collection_ctx.get("service_statuses", {}).get(service)
+    if not isinstance(svc_record, dict):
+        return None
+
+    svc_status = (_safe_optional_str(svc_record.get("status")) or "").upper()
+    if svc_status != "COMPLETED":
+        return None
+
+    op_records = (
+        [op for op in svc_record.get("operations", []) if isinstance(op, dict)]
+        if isinstance(svc_record.get("operations"), list)
+        else []
+    )
+    if op_records and operations:
+        completed_ops = {
+            _safe_optional_str(op.get("operation"))
+            for op in op_records
+            if (_safe_optional_str(op.get("status")) or "").upper() == "COMPLETED"
+        }
+        if not all(req_op in completed_ops for req_op in operations):
+            return None
+
+    if is_regional:
+        scanned_regions: Set[str] = set()
+        raw_regions = scan_meta.get("regions")
+        if isinstance(raw_regions, list):
+            for r in raw_regions:
+                r_str = _safe_optional_str(r)
+                if r_str:
+                    scanned_regions.add(r_str.lower())
+        single_reg = _safe_optional_str(scan_meta.get("region"))
+        if single_reg:
+            scanned_regions.add(single_reg.lower())
+
+        # Si aucune région scannée n'est documentée ou si la ressource est dans une autre région,
+        # une collecte ciblée sur target_region reste pertinente.
+        if not scanned_regions or not target_region or target_region.lower() not in scanned_regions:
+            return None
+
+    region_info = f" (région '{target_region}')" if is_regional and target_region else ""
+    return (
+        f"Le collecteur Agent 1 pour le service '{service}'{region_info} a déjà été exécuté "
+        "avec le statut COMPLETED lors de ce run sans trouver la ressource correspondante "
+        "(ressource potentiellement supprimée, hors périmètre du collecteur ou identifiant divergent) ; "
+        "relancer la même collecte serait redondant, vérification humaine requise."
+    )
+
+
+def _infer_primary_resource_service(
     *,
     resource_id: Optional[str],
     rule_id: Optional[str],
-    message: str,
     factors: Dict[str, Any],
 ) -> Optional[str]:
-    """Déduit le service AWS à partir du message explicite, de factors, de l'ARN, de l'ID ou du rule_id."""
-    msg_lower = message.lower()
-
-    # 0. Si le message mentionne explicitement un service AWS précis (ex. IAM ou KMS sur un finding EC2),
-    # on cible ce service pour ne pas regrouper à tort deux services distincts.
-    for unsupported_svc in _KNOWN_UNSUPPORTED_AWS_SERVICES:
-        if re.search(rf"\b{re.escape(unsupported_svc)}\b", msg_lower):
-            return unsupported_svc
-
-    explicit_message_services: Tuple[Tuple[str, str], ...] = (
-        (r"\b(?:iam|password\s+policy)\b", "iam"),
-        (r"\b(?:kms|key\s+rotation)\b", "kms"),
-        (r"\b(?:cloudtrail)\b", "cloudtrail"),
-        (r"\b(?:cloudwatch\s+logs?|log\s+groups?)\b", "logs"),
-        (r"\b(?:lambda)\b", "lambda"),
-        (r"\b(?:s3|public_access_block|publicaccessblock)\b", "s3"),
-        (r"\b(?:ec2|security\s+groups?|sg-[0-9a-f]+|i-[0-9a-f]+|vol-[0-9a-f]+|vpc|subnets?|nacls?|network\s+acls?|route\s+tables?)\b", "ec2"),
-    )
-    for pattern, svc in explicit_message_services:
-        if re.search(pattern, msg_lower, flags=re.IGNORECASE):
-            return svc
-
+    """Identifie le service AWS principal de la ressource évaluée (FINDING ou DRIFT)."""
     explicit_svc = _safe_optional_str(factors.get("service") or factors.get("aws_service"))
     if explicit_svc:
         return explicit_svc.lower()
 
-    # 1. Depuis un ARN AWS standard : arn:partition:service:region:account:resource
+    # Support des DRIFTs d'Agent 2 / Agent 3 : resource_type de la forme "AWS::S3::Bucket", "AWS::Logs::LogGroup", etc.
+    resource_type = _safe_optional_str(factors.get("resource_type"))
+    if resource_type and "::" in resource_type:
+        parts = resource_type.split("::")
+        if len(parts) >= 2 and parts[0].upper() == "AWS" and parts[1].strip():
+            rt_svc = parts[1].strip().lower()
+            rt_alias = {"cloudwatch": "logs", "awslambda": "lambda", "vpc": "ec2"}
+            return rt_alias.get(rt_svc, rt_svc)
+
+    # Depuis un ARN AWS standard : arn:partition:service:region:account:resource
     if resource_id and resource_id.startswith("arn:"):
         parts = resource_id.split(":")
-        if len(parts) >= 3 and parts[2]:
-            arn_svc = parts[2].strip().lower()
-            return arn_svc
+        if len(parts) >= 3 and parts[2].strip():
+            return parts[2].strip().lower()
 
-    # 2. Depuis les préfixes d'identifiants AWS typiques (EC2)
-    if resource_id:
-        if re.match(r"^(?:i|vol|sg|vpc|subnet|acl|rtb)-[0-9a-fA-F]+$", resource_id):
-            return "ec2"
+    # Depuis les préfixes d'identifiants AWS typiques (EC2)
+    if resource_id and re.match(r"^(?:i|vol|sg|vpc|subnet|acl|rtb)-[0-9a-fA-F]+$", resource_id):
+        return "ec2"
 
-    # 3. Depuis le rule_id Prowler (ex. prowler-aws-s3_bucket_..., ec2_instance_..., cloudwatch_log_group_...)
+    # Depuis le rule_id Prowler
     if rule_id:
         lowered_rule = rule_id.lower()
         normalized_rule = re.sub(r"^(?:prowler[-_])?(?:aws[-_])?", "", lowered_rule)
@@ -1674,15 +2131,97 @@ def _infer_aws_service(
         if mapped_prefix in AGENT1_SUPPORTED_SERVICES or mapped_prefix in _KNOWN_UNSUPPORTED_AWS_SERVICES:
             return mapped_prefix
 
-    # 4. Mots-clés génériques en repli depuis le message texte
-    keyword_to_service: Tuple[Tuple[str, str], ...] = (
-        (r"\b(?:buckets?)\b", "s3"),
-        (r"\b(?:instances?|volumes?)\b", "ec2"),
-        (r"\b(?:r[oô]les?|utilisateurs?|users?|groups?|managed\s+polic(?:y|ies))\b", "iam"),
-        (r"\b(?:cl[eé]s?\s+de\s+chiffrement)\b", "kms"),
-        (r"\b(?:trails?|event\s+selectors?)\b", "cloudtrail"),
+    return None
+
+
+def _infer_aws_service(
+    *,
+    resource_id: Optional[str],
+    rule_id: Optional[str],
+    message: str,
+    factors: Dict[str, Any],
+) -> Optional[str]:
+    """Déduit le service AWS à collecter sans détourner une ressource primaire vers un service cité en adjectif.
+
+    Règle de priorité :
+    1. Déterminer d'abord le service principal de la ressource (``factors['service']``,
+       ``factors['resource_type']`` d'un DRIFT, ARN ``resource_id``, préfixe EC2, ``rule_id``).
+    2. Si le message mentionne explicitement l'absence d'une ressource d'un *autre* service
+       secondaire (ex. ``"Rôle IAM non trouvé..."`` ou ``"sur la clé de chiffrement KMS associée"``
+       sur un volume EC2), cibler ce service secondaire — MAIS ne jamais détourner un bucket S3
+       vers ``kms`` simplement parce que le message parle de ``"chiffrement KMS du bucket S3"``.
+    3. À défaut de service principal (ex. DRIFT sans ``resource_type`` ni ARN), utiliser les
+       indices lexicaux du message.
+    """
+    msg_lower = message.lower()
+    primary_svc = _infer_primary_resource_service(
+        resource_id=resource_id,
+        rule_id=rule_id,
+        factors=factors,
     )
-    for pattern, svc in keyword_to_service:
+
+    # Si un service non supporté par Agent 1 est explicitement nommé dans le message
+    for unsupported_svc in _KNOWN_UNSUPPORTED_AWS_SERVICES:
+        if re.search(rf"\b{re.escape(unsupported_svc)}\b", msg_lower):
+            if primary_svc is None or primary_svc == unsupported_svc:
+                return unsupported_svc
+
+    # Détection stricte d'une ressource secondaire d'un autre service explicitement visée par le message
+    # (ex. sur un finding EC2 : "Rôle IAM non trouvé..." -> iam ; "clé KMS associée..." -> kms).
+    secondary_resource_patterns: Tuple[Tuple[str, str], ...] = (
+        (
+            r"\b(?:r[oô]les?\s+iam|utilisateurs?\s+iam|politiques?\s+iam|inventaire\s+iam|"
+            r"iam\s+(?:role|user|policy|inventory)|password\s+policy)\b",
+            "iam",
+        ),
+        (
+            r"\b(?:cl[eé]s?\s+(?:de\s+chiffrement\s+)?kms|kms\s+keys?|rotation\s+de\s+la\s+cl[eé]\s+kms|key\s+rotation)\b",
+            "kms",
+        ),
+        (r"\b(?:trails?\s+cloudtrail|cloudtrail\s+trails?)\b", "cloudtrail"),
+        (r"\b(?:cloudwatch\s+logs?|log\s+groups?|groupes?\s+de\s+logs?)\b", "logs"),
+        (r"\b(?:fonctions?\s+lambda|lambda\s+functions?)\b", "lambda"),
+        (
+            r"\b(?:security\s+groups?|groupes?\s+de\s+s[eé]curit[eé]|sg-[0-9a-f]+|"
+            r"instances?\s+ec2|volumes?\s+ebs|nacls?|network\s+acls?|route\s+tables?)\b",
+            "ec2",
+        ),
+        (r"\b(?:buckets?\s+s3|s3\s+buckets?|public_access_block|publicaccessblock)\b", "s3"),
+    )
+
+    if primary_svc is not None:
+        # Si le message mentionne explicitement le service primaire (ex. "bucket S3 ... chiffrement KMS"),
+        # on conserve le service primaire !
+        primary_mentioned = bool(
+            (primary_svc == "s3" and re.search(r"\b(?:s3|buckets?)\b", msg_lower))
+            or (primary_svc == "ec2" and re.search(r"\b(?:ec2|instances?|i-[0-9a-f]+|vol-[0-9a-f]+|sg-[0-9a-f]+|security\s+groups?)\b", msg_lower))
+            or (primary_svc == "iam" and re.search(r"\b(?:iam|password[\s_-]?policy)\b", msg_lower))
+            or (primary_svc == "kms" and re.search(r"\bkms\b", msg_lower))
+            or (primary_svc == "logs" and re.search(r"\b(?:logs?|cloudwatch)\b", msg_lower))
+            or (primary_svc == "lambda" and re.search(r"\blambda\b", msg_lower))
+            or (primary_svc == "cloudtrail" and re.search(r"\b(?:cloudtrail|trails?)\b", msg_lower))
+        )
+        if not primary_mentioned:
+            for pattern, candidate_svc in secondary_resource_patterns:
+                if candidate_svc != primary_svc and re.search(pattern, msg_lower, flags=re.IGNORECASE):
+                    return candidate_svc
+        return primary_svc
+
+    # Aucun service primaire déductible des métadonnées : inférence lexicale complète depuis le message
+    explicit_message_services: Tuple[Tuple[str, str], ...] = (
+        (r"\b(?:iam|password\s+policy|r[oô]les?|utilisateurs?|users?|groups?|managed\s+polic(?:y|ies))\b", "iam"),
+        (r"\b(?:s3|buckets?|public_access_block|publicaccessblock)\b", "s3"),
+        (
+            r"\b(?:ec2|instances?|volumes?|security\s+groups?|sg-[0-9a-f]+|i-[0-9a-f]+|"
+            r"vol-[0-9a-f]+|vpc|subnets?|nacls?|network\s+acls?|route\s+tables?)\b",
+            "ec2",
+        ),
+        (r"\b(?:kms|key\s+rotation|cl[eé]s?\s+de\s+chiffrement)\b", "kms"),
+        (r"\b(?:cloudwatch\s+logs?|log\s+groups?)\b", "logs"),
+        (r"\b(?:lambda|fonctions?\s+lambda)\b", "lambda"),
+        (r"\b(?:cloudtrail|trails?|event\s+selectors?)\b", "cloudtrail"),
+    )
+    for pattern, svc in explicit_message_services:
         if re.search(pattern, msg_lower, flags=re.IGNORECASE):
             return svc
 

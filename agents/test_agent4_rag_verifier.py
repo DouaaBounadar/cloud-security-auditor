@@ -215,9 +215,11 @@ class TestAgent4RagVerifier(unittest.TestCase):
                 ]
             }
 
-        # Vérifie à la fois avec l'évaluateur déterministe et avec le callback LLM simulé
+        # Vérifie que le comparateur déterministe reste conservateur (INCONCLUSIVE) sur
+        # une phrase complexe multi-clauses, tandis que le vérificateur sémantique LLM
+        # produit REFUTED avec citation traçable.
         det_result = verify_alert_with_rag(alert, self.kb)
-        self.assertEqual(det_result["verdict"], VERDICT_REFUTED)
+        self.assertEqual(det_result["verdict"], VERDICT_INCONCLUSIVE)
 
         llm_result = verify_alert_with_rag(alert, self.kb, llm_verifier=mock_llm)
         self.assertEqual(llm_result["verdict"], VERDICT_REFUTED)
@@ -297,8 +299,10 @@ class TestAgent4RagVerifier(unittest.TestCase):
         self.assertEqual(len(result["confirmed_claims"]), 1)
         self.assertEqual(len(result["refuted_claims"]), 1)
         self.assertEqual(len(result["unverifiable_claims"]), 1)
-        # Dès qu'une affirmation est formellement contredite, le verdict global signale REFUTED
-        self.assertEqual(result["verdict"], VERDICT_REFUTED)
+        # Dès que les verdicts sont mixtes ou qu'au moins une affirmation reste
+        # INCONCLUSIVE, le verdict global doit rester INCONCLUSIVE tout en conservant
+        # les verdicts individuels.
+        self.assertEqual(result["verdict"], VERDICT_INCONCLUSIVE)
         self.assertEqual(
             {s["doc_id"] for s in result["sources_used"]},
             {"aws-kms-rot-001", "prowler-iam-pwd-14"},
@@ -616,6 +620,570 @@ class TestAgent4RagVerifier(unittest.TestCase):
         self.assertTrue(human_alert_after["human_review_required"])
         self.assertEqual(verified_mixed[0]["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
         self.assertTrue(verified_mixed[0]["requires_human_review"])
+
+    def test_11_rag_refuted_keeps_verification_and_human_review_required(self) -> None:
+        """Cohérence RAG_REFUTED : l'alerte reste non résolue (verification + human review requises)."""
+        wrong_claim = (
+            "Activer BlockPublicAcls supprime et ignore toutes les ACL publiques existantes "
+            "sur un compartiment S3 sans activer IgnorePublicAcls."
+        )
+        assessment = {
+            "target_ref": "finding:301",
+            "resource_id": "arn:aws:s3:::sample-bucket",
+            "rule_id": "prowler-aws-s3_bucket_public_access",
+            "assessment_status": ASSESSMENT_STATUS_PENDING_VERIFICATION,
+            "requires_human_review": False,
+            "alerts": [
+                _make_rag_alert(
+                    alert_type=ALERT_CONTRADICTION,
+                    target_ref="finding:301",
+                    resource_id="arn:aws:s3:::sample-bucket",
+                    rule_id="prowler-aws-s3_bucket_public_access",
+                    description=wrong_claim,
+                )
+            ],
+        }
+
+        def refuting_llm(_payload: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "claim_evaluations": [
+                    {
+                        "claim_id": "claim_1",
+                        "verdict": "REFUTED",
+                        "explanation": "Contredit directement par la documentation officielle AWS S3.",
+                        "supporting_doc_ids": ["aws-s3-pab-001"],
+                    }
+                ]
+            }
+
+        updated = verify_agent4_alerts([assessment], self.kb, llm_verifier=refuting_llm)
+        alert_after = updated[0]["alerts"][0]
+
+        self.assertEqual(alert_after["alert_status"], ALERT_STATUS_RAG_REFUTED)
+        self.assertTrue(alert_after["verification_required"])
+        self.assertTrue(alert_after["human_review_required"])
+        self.assertEqual(updated[0]["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
+        self.assertTrue(updated[0]["requires_human_review"])
+
+    def test_12_mixed_aggregation_always_inconclusive(self) -> None:
+        """Agrégation prudente : tout mélange ou présence d'INCONCLUSIVE -> verdict global INCONCLUSIVE."""
+        c1 = "La rotation automatique des clés KMS renouvelle le matériel cryptographique chaque année."
+        c2 = "Le contrôle Prowler iam_password_policy_minimum_length_14 vérifie l'activation du MFA."
+        alert = _make_rag_alert(
+            target_ref="finding:302",
+            evidence_to_verify=[
+                {"axis": "G", "evidence": c1},
+                {"axis": "E", "evidence": c2},
+            ],
+        )
+
+        combinations = [
+            ("CONFIRMED", "aws-kms-rot-001", "REFUTED", "prowler-iam-pwd-14"),
+            ("REFUTED", "aws-kms-rot-001", "INCONCLUSIVE", None),
+            ("CONFIRMED", "aws-kms-rot-001", "INCONCLUSIVE", None),
+        ]
+        for v1, d1, v2, d2 in combinations:
+            def _make_llm(verdict1: str, doc1: str, verdict2: str, doc2: str | None):
+                def _cb(_p: Dict[str, Any]) -> Dict[str, Any]:
+                    return {
+                        "claim_evaluations": [
+                            {
+                                "claim_id": "claim_1",
+                                "verdict": verdict1,
+                                "explanation": "Eval 1.",
+                                "supporting_doc_ids": [doc1] if doc1 else [],
+                            },
+                            {
+                                "claim_id": "claim_2",
+                                "verdict": verdict2,
+                                "explanation": "Eval 2.",
+                                "supporting_doc_ids": [doc2] if doc2 else [],
+                            },
+                        ]
+                    }
+                return _cb
+
+            res = verify_alert_with_rag(alert, self.kb, llm_verifier=_make_llm(v1, d1, v2, d2))
+            self.assertEqual(res["verdict"], VERDICT_INCONCLUSIVE)
+            self.assertEqual(len(res["claim_evaluations"]), 2)
+            self.assertEqual(
+                [e["verdict"] for e in res["claim_evaluations"]],
+                [v1, v2],
+            )
+
+    def test_13_live_aws_state_fr_en_variants_block_before_search_and_llm(self) -> None:
+        """Garde-fou état réel AWS FR/EN : bloque AVANT recherche documentaire et AVANT appel LLM."""
+        live_claims = [
+            "Le bucket est public.",
+            "The bucket is public.",
+            "Notre instance est exposée sur Internet.",
+            "Le bucket de production est chiffré.",
+            "Le rôle dispose des droits administrateur.",
+            "La politique de mot de passe IAM n'expire pas les mots de passe.",
+            "The password policy does not require lowercase letters.",
+            "L'accès public est activé.",
+            "Encryption is currently disabled.",
+            "Le bucket 'audit-archive' autorise l'accès public.",
+        ]
+
+        search_called = False
+        llm_called = False
+        original_search = self.kb.search
+
+        def spying_search(*args: Any, **kwargs: Any) -> Any:
+            nonlocal search_called
+            search_called = True
+            return original_search(*args, **kwargs)
+
+        def forbidden_llm(_payload: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal llm_called
+            llm_called = True
+            return {}
+
+        self.kb.search = spying_search  # type: ignore[method-assign]
+        try:
+            for idx, live_claim in enumerate(live_claims):
+                alert = _make_rag_alert(
+                    alert_type=ALERT_CONTRADICTION,
+                    target_ref=f"finding:31{idx}",
+                    description=live_claim,
+                )
+                res = verify_alert_with_rag(alert, self.kb, llm_verifier=forbidden_llm)
+                self.assertEqual(res["verdict"], VERDICT_INCONCLUSIVE, msg=f"Échec sur : {live_claim}")
+                self.assertEqual(res["confirmed_claims"], [])
+                self.assertEqual(res["refuted_claims"], [])
+                self.assertEqual(len(res["unverifiable_claims"]), 1)
+                self.assertFalse(search_called, msg=f"search() ne doit pas être appelé pour : {live_claim}")
+                self.assertFalse(llm_called, msg=f"llm_verifier ne doit pas être appelé pour : {live_claim}")
+        finally:
+            self.kb.search = original_search  # type: ignore[method-assign]
+
+    def test_14_conservative_deterministic_comparator_avoids_false_refutations(self) -> None:
+        """Comparateur déterministe conservateur : n'importe, nuances et conflits intra-chunk -> INCONCLUSIVE."""
+        kb = KnowledgeBase(
+            [
+                DocumentChunk(
+                    doc_id="doc-intra-conflict",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="Lambda VPC note mixte",
+                    service="lambda",
+                    reference="aws://lambda/mixed",
+                    content=(
+                        "L'attachement d'une fonction AWS Lambda à un VPC ajoute une latence de "
+                        "création d'interface réseau ENI lors du démarrage à froid. "
+                        "L'attachement d'une fonction AWS Lambda à un VPC n'ajoute pas de latence "
+                        "de création d'interface réseau ENI lors du démarrage à froid."
+                    ),
+                ),
+                DocumentChunk(
+                    doc_id="doc-nuance",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="IAM condition",
+                    service="iam",
+                    reference="aws://iam/nimporte",
+                    content=(
+                        "Une politique IAM autorise n'importe quelle action uniquement si "
+                        "le paramètre Action contient le caractère générique étoile."
+                    ),
+                ),
+            ]
+        )
+
+        # Conflit intra-document -> INCONCLUSIVE (et non REFUTED)
+        a_intra = _make_rag_alert(
+            target_ref="finding:340",
+            resource_id="arn:aws:lambda:eu-west-1:123456789012:function:fn",
+            rule_id="prowler-aws-lambda_function_inside_vpc",
+            evidence_to_verify=[
+                {
+                    "axis": "I",
+                    "evidence": (
+                        "L'attachement d'une fonction AWS Lambda à un VPC ajoute une latence de "
+                        "création d'interface réseau ENI lors du démarrage à froid."
+                    ),
+                }
+            ],
+        )
+        res_intra = verify_alert_with_rag(a_intra, kb)
+        self.assertEqual(res_intra["verdict"], VERDICT_INCONCLUSIVE)
+
+        # Phrase contenant "n'importe" et "uniquement si" -> INCONCLUSIVE
+        a_nimporte = _make_rag_alert(
+            target_ref="finding:341",
+            resource_id="account-iam",
+            rule_id="prowler-aws-iam_policy_check",
+            evidence_to_verify=[
+                {
+                    "axis": "G",
+                    "evidence": "Une politique IAM autorise une action lorsque le paramètre Action contient étoile.",
+                }
+            ],
+        )
+        res_nimporte = verify_alert_with_rag(a_nimporte, kb)
+        self.assertEqual(res_nimporte["verdict"], VERDICT_INCONCLUSIVE)
+
+    def test_15_source_authority_distinguishes_aws_cis_and_prowler(self) -> None:
+        """Distinction autorité AWS / CIS / Prowler : ni CIS ni Prowler (même combinés) ne prouvent une obligation AWS."""
+        non_aws_kb = KnowledgeBase(
+            [c for c in self.kb.chunks if c.source_type in {SOURCE_CIS_BENCHMARK, SOURCE_PROWLER_CONTROL}]
+        )
+        mandate_claims = [
+            "AWS requiert techniquement une longueur minimale de 14 caractères pour les mots de passe IAM.",
+            "AWS requires a minimum password length of 14 characters in IAM.",
+        ]
+        for idx, claim_text in enumerate(mandate_claims):
+            alert = _make_rag_alert(
+                target_ref=f"finding:35{idx}",
+                rule_id="prowler-aws-iam_password_policy_minimum_length_14",
+                evidence_to_verify=[{"axis": "G", "evidence": claim_text}],
+            )
+            for attempted_verdict in (VERDICT_CONFIRMED, VERDICT_REFUTED):
+                def _llm(_p: Dict[str, Any], v: str = attempted_verdict) -> Dict[str, Any]:
+                    return {
+                        "claim_evaluations": [
+                            {
+                                "claim_id": "claim_1",
+                                "verdict": v,
+                                "explanation": "Conclusion basée sur CIS et Prowler uniquement.",
+                                "supporting_doc_ids": ["cis-aws-iam-1.8", "prowler-iam-pwd-14"],
+                            }
+                        ]
+                    }
+
+                res = verify_alert_with_rag(alert, non_aws_kb, llm_verifier=_llm)
+                self.assertEqual(res["verdict"], VERDICT_INCONCLUSIVE)
+                self.assertTrue(
+                    any("TECHNICAL_BEHAVIOR" in lim for lim in res["verification_limits"])
+                )
+                for src in res["sources_used"]:
+                    self.assertIn(src["authority_level"], {"BEST_PRACTICE", "CONTROL_DEFINITION"})
+
+        # Avec une source AWS_OFFICIAL, authority_level=TECHNICAL_BEHAVIOR est bien exposé
+        aws_doc = DocumentChunk(
+            doc_id="aws-iam-pwd-limits",
+            source_type=SOURCE_AWS_OFFICIAL,
+            title="AWS IAM Password Policy Limits",
+            service="iam",
+            rule_id="iam_password_policy_minimum_length_14",
+            reference="https://docs.aws.amazon.com/IAM/latest/APIReference/API_UpdateAccountPasswordPolicy.html",
+            content="AWS IAM autorise techniquement MinimumPasswordLength entre 6 et 128 caractères.",
+        )
+        aws_kb = KnowledgeBase([aws_doc])
+        alert_aws = _make_rag_alert(
+            target_ref="finding:359",
+            rule_id="prowler-aws-iam_password_policy_minimum_length_14",
+            evidence_to_verify=[{"axis": "G", "evidence": mandate_claims[0]}],
+        )
+
+        def aws_refute_llm(_p: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "claim_evaluations": [
+                    {
+                        "claim_id": "claim_1",
+                        "verdict": "REFUTED",
+                        "explanation": "La documentation API officielle AWS IAM indique une plage de 6 à 128.",
+                        "supporting_doc_ids": ["aws-iam-pwd-limits"],
+                    }
+                ]
+            }
+
+        res_aws = verify_alert_with_rag(alert_aws, aws_kb, llm_verifier=aws_refute_llm)
+        self.assertEqual(res_aws["verdict"], VERDICT_REFUTED)
+        self.assertEqual(res_aws["sources_used"][0]["authority_level"], "TECHNICAL_BEHAVIOR")
+
+    def test_16_strict_llm_response_validation(self) -> None:
+        """Validation LLM stricte : doublon claim_id, conflicting_sources non bool, supporting_doc_ids invalide, doc_id halluciné tracé."""
+        claim = (
+            "La rotation automatique des clés KMS gérées par le client renouvelle le "
+            "matériel cryptographique chaque année tout en conservant le même KeyId."
+        )
+        alert = _make_rag_alert(
+            target_ref="finding:360",
+            evidence_to_verify=[{"axis": "G", "evidence": claim}],
+        )
+
+        # 1. claim_id dupliqué -> INCONCLUSIVE + avertissement
+        dup_llm = lambda _p: {
+            "claim_evaluations": [
+                {
+                    "claim_id": "claim_1",
+                    "verdict": "CONFIRMED",
+                    "explanation": "Première entrée.",
+                    "supporting_doc_ids": ["aws-kms-rot-001"],
+                },
+                {
+                    "claim_id": "claim_1",
+                    "verdict": "REFUTED",
+                    "explanation": "Seconde entrée contradictoire.",
+                    "supporting_doc_ids": ["aws-kms-rot-001"],
+                },
+            ]
+        }
+        res_dup = verify_alert_with_rag(alert, self.kb, llm_verifier=dup_llm)
+        self.assertEqual(res_dup["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertTrue(any("dupliqué" in lim.lower() for lim in res_dup["verification_limits"]))
+
+        # 2. conflicting_sources = "false" (chaîne au lieu de bool) -> INCONCLUSIVE + avertissement
+        str_bool_llm = lambda _p: {
+            "claim_evaluations": [
+                {
+                    "claim_id": "claim_1",
+                    "verdict": "CONFIRMED",
+                    "explanation": "Confirme.",
+                    "supporting_doc_ids": ["aws-kms-rot-001"],
+                    "conflicting_sources": "false",
+                }
+            ]
+        }
+        res_str_bool = verify_alert_with_rag(alert, self.kb, llm_verifier=str_bool_llm)
+        self.assertEqual(res_str_bool["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertTrue(
+            any("conflicting_sources" in lim for lim in res_str_bool["verification_limits"])
+        )
+
+        # 3. supporting_doc_ids = "aws-kms-rot-001" (str au lieu de list) -> INCONCLUSIVE + avertissement
+        bad_docs_llm = lambda _p: {
+            "claim_evaluations": [
+                {
+                    "claim_id": "claim_1",
+                    "verdict": "CONFIRMED",
+                    "explanation": "Confirme.",
+                    "supporting_doc_ids": "aws-kms-rot-001",
+                }
+            ]
+        }
+        res_bad_docs = verify_alert_with_rag(alert, self.kb, llm_verifier=bad_docs_llm)
+        self.assertEqual(res_bad_docs["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertTrue(
+            any("supporting_doc_ids" in lim for lim in res_bad_docs["verification_limits"])
+        )
+
+        # 4. Mélange doc_id valide + doc_id halluciné -> doc halluciné écarté ET tracé dans verification_limits
+        mixed_docs_llm = lambda _p: {
+            "claim_evaluations": [
+                {
+                    "claim_id": "claim_1",
+                    "verdict": "CONFIRMED",
+                    "explanation": "Confirmé par KMS.",
+                    "supporting_doc_ids": ["aws-kms-rot-001", "doc-invente-999"],
+                }
+            ]
+        }
+        res_mixed = verify_alert_with_rag(alert, self.kb, llm_verifier=mixed_docs_llm)
+        self.assertEqual(res_mixed["verdict"], VERDICT_CONFIRMED)
+        self.assertEqual([s["doc_id"] for s in res_mixed["sources_used"]], ["aws-kms-rot-001"])
+        self.assertTrue(
+            any("doc-invente-999" in lim for lim in res_mixed["verification_limits"])
+        )
+
+
+    def test_17_control_misinterpretation_polarity_refutes_wrong_llm_hypothesis_instead_of_validating(self) -> None:
+        """Étape 3 (Points 1 & 2) : Une mauvaise interprétation signalée dans reported_mismatch est REFUTED (jamais VALIDATED)."""
+        # Pipeline complet Détecteur -> RAG sur le cas classique :
+        # "Le LLM interprète le contrôle comme une vérification MFA alors que la définition Prowler porte sur la longueur minimale..."
+        agent3_payload = {
+            "run_id": "run-step3-polarity",
+            "status": "COMPLETED",
+            "assessments": [
+                {
+                    "target_type": "FINDING",
+                    "target_ref": "finding:370",
+                    "factors": {
+                        "resource_id": "account-password-policy",
+                        "rule_id": "prowler-aws-iam_password_policy_minimum_length_14",
+                        "control_context": {
+                            "check_id": "iam_password_policy_minimum_length_14",
+                            "description": "Ensure IAM password policy requires minimum length of 14 or greater.",
+                        },
+                        "control_misinterpretations": [
+                            "Le LLM interprète le contrôle comme une vérification de l'activation du MFA alors que la définition Prowler porte sur la longueur minimale du mot de passe IAM."
+                        ],
+                        "llm_proposal": {
+                            "global_summary": "Le contrôle échoue car le MFA n'est pas activé."
+                        },
+                    },
+                }
+            ],
+        }
+
+        detected = detect_alerts(agent3_payload)
+        self.assertEqual(len(detected), 1)
+        self.assertEqual(len(detected[0]["alerts"]), 1)
+
+        # Le détecteur et l'extracteur RAG soumettent l'hypothèse erronée du LLM ("...vérifie l'activation du MFA")
+        # que la fiche Prowler prowler-iam-pwd-14 ("Ce contrôle ne vérifie pas l'activation du MFA.") réfute directement !
+        verified = verify_agent4_alerts(detected, self.kb)
+        res_after = verified[0]
+        alert_after = res_after["alerts"][0]
+
+        self.assertEqual(alert_after["rag_verification"]["verdict"], VERDICT_REFUTED)
+        self.assertEqual(alert_after["alert_status"], ALERT_STATUS_RAG_REFUTED)
+        # L'évaluation erronée ne doit JAMAIS ressortir VALIDATED
+        self.assertEqual(res_after["assessment_status"], ASSESSMENT_STATUS_INCONCLUSIVE)
+        self.assertTrue(res_after["requires_human_review"])
+
+    def test_18_public_aws_managed_policy_documentation_claims_are_not_blocked_as_live_state(self) -> None:
+        """Étape 3 (Point 3) : Les affirmations documentaires sur arn:aws:iam::aws:policy/... sont vérifiées par le RAG."""
+        kb_with_admin_policy = KnowledgeBase(
+            list(self.kb.chunks)
+            + [
+                DocumentChunk(
+                    doc_id="aws-iam-admin-policy-doc",
+                    source_type=SOURCE_AWS_OFFICIAL,
+                    title="AWS Managed Policy: AdministratorAccess",
+                    service="iam",
+                    rule_id="iam_aws_attached_policy_no_administrative_privileges",
+                    reference="https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AdministratorAccess.html",
+                    content=(
+                        "La politique gérée par AWS arn:aws:iam::aws:policy/AdministratorAccess "
+                        "accorde tous les privilèges administrateur ('*:*') sur tous les services et ressources AWS."
+                    ),
+                    tags=("iam", "administratoraccess", "aws-managed"),
+                )
+            ]
+        )
+
+        # 1. Affirmation documentaire légitime citant l'ARN public AWS-managed -> NON bloquée par _LIVE_AWS_STATE_PATTERNS
+        public_policy_claim = (
+            "La politique gérée par AWS arn:aws:iam::aws:policy/AdministratorAccess "
+            "n'accorde pas tous les privilèges administrateur sur les services et ressources AWS."
+        )
+        alert_public = _make_rag_alert(
+            alert_type=ALERT_CONTRADICTION,
+            target_ref="finding:380",
+            resource_id="arn:aws:iam::aws:policy/AdministratorAccess",
+            rule_id="iam_aws_attached_policy_no_administrative_privileges",
+            description=public_policy_claim,
+        )
+
+        def refuting_admin_llm(_payload: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "claim_evaluations": [
+                    {
+                        "claim_id": "claim_1",
+                        "verdict": "REFUTED",
+                        "explanation": "La doc officielle AWS indique qu'AdministratorAccess accorde '*:*'.",
+                        "supporting_doc_ids": ["aws-iam-admin-policy-doc"],
+                    }
+                ]
+            }
+
+        res_public = verify_alert_with_rag(
+            alert_public, kb_with_admin_policy, llm_verifier=refuting_admin_llm
+        )
+        self.assertEqual(res_public["verdict"], VERDICT_REFUTED)
+        self.assertEqual(res_public["sources_used"][0]["doc_id"], "aws-iam-admin-policy-doc")
+
+        # 2. En revanche, une affirmation d'attachement réel sur le compte client reste bloquée en INCONCLUSIVE !
+        live_attachment_claim = (
+            "La politique arn:aws:iam::aws:policy/AdministratorAccess est attachée au rôle sur notre compte AWS."
+        )
+        alert_live = _make_rag_alert(
+            alert_type=ALERT_CONTRADICTION,
+            target_ref="finding:381",
+            resource_id="arn:aws:iam::aws:policy/AdministratorAccess",
+            rule_id="iam_aws_attached_policy_no_administrative_privileges",
+            description=live_attachment_claim,
+        )
+        res_live = verify_alert_with_rag(
+            alert_live, kb_with_admin_policy, llm_verifier=refuting_admin_llm
+        )
+        self.assertEqual(res_live["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertEqual(res_live["refuted_claims"], [])
+
+    def test_19_short_context_metadata_like_severity_low_does_not_poison_valid_rag_verdict(self) -> None:
+        """Étape 3 (Point 4) : Une métadonnée courte ('severity: LOW') ne fait pas échouer une preuve documentaire CONFIRMED."""
+        valid_doc_claim = (
+            "La rotation automatique des clés KMS gérées par le client renouvelle le "
+            "matériel cryptographique chaque année tout en conservant le même KeyId."
+        )
+        # Cas mixte (comme finding:18 du run1) : une vraie affirmation documentaire + "severity: LOW"
+        alert_with_meta = _make_rag_alert(
+            target_ref="finding:390",
+            evidence_to_verify=[
+                {"axis": "G", "evidence": valid_doc_claim},
+                {"axis": "G", "evidence": "severity: LOW"},
+            ],
+        )
+        res_mixed = verify_alert_with_rag(alert_with_meta, self.kb)
+        self.assertEqual(res_mixed["verdict"], VERDICT_CONFIRMED)
+        self.assertEqual(len(res_mixed["confirmed_claims"]), 1)
+        self.assertEqual(res_mixed["unverifiable_claims"], [])
+        self.assertTrue(
+            any("severity: LOW" in lim for lim in res_mixed["verification_limits"])
+        )
+
+        # Garde-fou : si l'alerte ne contient QUE "severity: LOW" sans aucune affirmation documentaire,
+        # le verdict global reste prudemment INCONCLUSIVE.
+        alert_only_meta = _make_rag_alert(
+            target_ref="finding:391",
+            evidence_to_verify=[{"axis": "G", "evidence": "severity: LOW"}],
+        )
+        res_only_meta = verify_alert_with_rag(alert_only_meta, self.kb)
+        self.assertEqual(res_only_meta["verdict"], VERDICT_INCONCLUSIVE)
+        self.assertEqual(len(res_only_meta["unverifiable_claims"]), 1)
+
+    def test_20_pending_agent1_collection_keeps_pending_verification_after_rag_while_keeping_human_review_info(self) -> None:
+        """Étape 3 (Point 5) : Après RAG, une collecte Agent 1 en attente garde PENDING_VERIFICATION sans perdre requires_human_review."""
+        agent3_payload = {
+            "run_id": "run-step3-agg",
+            "status": "COMPLETED",
+            "assessments": [
+                {
+                    "target_type": "FINDING",
+                    "target_ref": "finding:400",
+                    "factors": {
+                        "resource_id": "arn:aws:ec2:eu-west-1:123456789012:volume/vol-099988887777",
+                        "rule_id": "prowler-aws-ec2_ebs_volume_encryption",
+                        "validation_notes": [
+                            "Certaines preuves de G ne sont pas retrouvées dans le contexte."
+                        ],
+                        "llm_proposal": {
+                            "G": {
+                                "score": 3,
+                                "justification": "Test.",
+                                "evidences": [
+                                    # Preuve sans documentation correspondante -> RAG_INCONCLUSIVE (human_review_required=True)
+                                    "AWS Macie chiffre automatiquement les volumes EBS orphelins via Zstandard."
+                                ],
+                            },
+                            "uncertainties": [
+                                # Collecte Agent 1 possible sur EC2 -> PENDING_COLLECTION
+                                "Exposition réseau inconnue en l'absence des règles de Security Group EC2.",
+                                # Permission KMS non confirmée -> HUMAN_REVIEW_REQUIRED
+                                "Données Boto3 manquantes sur la clé de chiffrement KMS associée.",
+                            ],
+                        },
+                    },
+                }
+            ],
+            "service_statuses": {"ec2": {"status": "COMPLETED"}},
+        }
+
+        detected = detect_alerts(agent3_payload)
+        self.assertEqual(detected[0]["assessment_status"], ASSESSMENT_STATUS_PENDING_VERIFICATION)
+        self.assertTrue(detected[0]["requires_human_review"])
+
+        verified = verify_agent4_alerts(detected, self.kb)
+        res_after = verified[0]
+
+        # La collecte EC2 est toujours en attente -> le statut global reste PENDING_VERIFICATION
+        self.assertEqual(res_after["assessment_status"], ASSESSMENT_STATUS_PENDING_VERIFICATION)
+        # Toutes les alertes nécessitant une revue humaine et leurs raisons sont intégralement préservées
+        self.assertTrue(res_after["requires_human_review"])
+        self.assertIn("inconclusive_reason", res_after)
+        self.assertIn("kms", res_after["inconclusive_reason"])
+
+        rag_alert = next(a for a in res_after["alerts"] if a["verification_route"] == ROUTE_RAG)
+        col_alert = next(a for a in res_after["alerts"] if a["verification_route"] == ROUTE_AGENT1_COLLECTION)
+        hum_alert = next(a for a in res_after["alerts"] if a["verification_route"] == ROUTE_HUMAN_REVIEW)
+
+        self.assertEqual(rag_alert["alert_status"], ALERT_STATUS_RAG_INCONCLUSIVE)
+        self.assertTrue(rag_alert["human_review_required"])
+        self.assertEqual(col_alert["alert_status"], ALERT_STATUS_PENDING_COLLECTION)
+        self.assertIsNotNone(col_alert["collection_request"])
+        self.assertEqual(hum_alert["alert_status"], ALERT_STATUS_HUMAN_REVIEW_REQUIRED)
+        self.assertTrue(hum_alert["human_review_required"])
 
 
 if __name__ == "__main__":

@@ -81,6 +81,21 @@ ALLOWED_SOURCE_TYPES: Set[str] = {
     SOURCE_NIST_NVD,
 }
 
+# Niveaux d'autorité documentaire (distingue règle technique AWS, contrôle Prowler, recommandation CIS et vulnérabilité)
+AUTHORITY_TECHNICAL_BEHAVIOR = "TECHNICAL_BEHAVIOR"
+AUTHORITY_CONTROL_DEFINITION = "CONTROL_DEFINITION"
+AUTHORITY_BEST_PRACTICE = "BEST_PRACTICE"
+AUTHORITY_VULNERABILITY = "VULNERABILITY"
+
+SOURCE_AUTHORITY_LEVELS: Dict[str, str] = {
+    SOURCE_AWS_OFFICIAL: AUTHORITY_TECHNICAL_BEHAVIOR,
+    SOURCE_PROWLER_CONTROL: AUTHORITY_CONTROL_DEFINITION,
+    SOURCE_CIS_BENCHMARK: AUTHORITY_BEST_PRACTICE,
+    SOURCE_NIST_NVD: AUTHORITY_VULNERABILITY,
+}
+
+ALLOWED_AUTHORITY_LEVELS: Set[str] = set(SOURCE_AUTHORITY_LEVELS.values())
+
 # Catégories d'alertes éligibles au RAG
 RAG_ELIGIBLE_ALERT_TYPES: Set[str] = {
     ALERT_CONTRADICTION,
@@ -117,33 +132,115 @@ _VULNERABILITY_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 # Motifs détectant qu'une affirmation porte sur l'état réel d'une ressource ou d'un compte AWS
 # (ce que la documentation technique générale ne peut JAMAIS confirmer ni réfuter seule).
+# ARNs publics officiels gérés par AWS (namespace 'aws' au lieu d'un account_id client à 12 chiffres),
+# ex. arn:aws:iam::aws:policy/AdministratorAccess, dont la définition est publique et documentée.
+_AWS_PUBLIC_MANAGED_ARN_PATTERN = re.compile(
+    r"\barn:aws[a-z0-9-]*:[a-z0-9-]*:[a-z0-9-]*:aws:[a-z0-9_-]+/[A-Za-z0-9+=,.@_-]+",
+    re.IGNORECASE,
+)
+
+# Noms connus de politiques ou artefacts globaux AWS-managed fréquemment cités sans ARN
+_AWS_PUBLIC_POLICY_NAMES_PATTERN = re.compile(
+    r"\b(?:AWSManaged|AdministratorAccess|PowerUserAccess|ReadOnlyAccess|SecurityAudit|"
+    r"ViewOnlyAccess|SystemAdministrator|NetworkAdministrator|DatabaseAdministrator|"
+    r"AWS[A-Z][A-Za-z0-9]+(?:RolePolicy|ExecutionRole|FullAccess|ReadOnlyAccess|ServiceRolePolicy))\b"
+)
+
+# Métadonnées scalaires courtes d'événement (ex. "severity: LOW", "status_code=FAIL", "event.severity=HIGH")
+# qui sont des étiquettes factuelles du finding/drift et non des affirmations documentaires techniques.
+_SHORT_CONTEXT_METADATA_PATTERN = re.compile(
+    r"^\s*(?:event\.)?(?:severity|status_code|status|level|change_type|score|g|e|i)\s*[:=]\s*"
+    r"['\"]?[a-z0-9_.-]+['\"]?\s*$",
+    re.IGNORECASE,
+)
+
 _LIVE_AWS_STATE_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    # Identifiants concrets d'infrastructure AWS
-    re.compile(r"\barn:aws[a-z0-9-]*:[a-z0-9-]*:[a-z0-9-]*:\d{0,12}:[^\s]+", re.IGNORECASE),
+    # Identifiants concrets d'infrastructure AWS appartenant à un compte client (account_id numérique ou ARN hors namespace ':aws:')
+    re.compile(r"\barn:aws[a-z0-9-]*:[a-z0-9-]*:[a-z0-9-]*:(?!aws:)\d{0,12}:[^\s]+", re.IGNORECASE),
     re.compile(r"\b(?:i|vol|sg|vpc|subnet|acl|rtb|eni|igw|nat|snap)-[0-9a-f]{6,17}\b", re.IGNORECASE),
-    # Valeurs d'observation runtime typiques (findings Prowler / attributs Boto3 d'instance)
+    # Valeurs d'observation runtime / snapshots / compte concret (FR & EN)
     re.compile(
-        r"\b(?:dans\s+le\s+snapshot\s+boto3|boto3\s+indique|observ[eé]e?s?\s+sur\s+le\s+(?:bucket|compte|volume|r[oô]le)|"
-        r"actuellement\s+(?:activ[eé]|d[eé]sactiv[eé]|expos[eé]|configur[eé]|ouvert)|"
-        r"sur\s+(?:notre|ce|le)\s+compte\s+aws|ressource\s+r[eé]elle|"
-        r"tag\s+environment\s*=|status_extended\s+mentionne|"
-        r"corp-[a-z0-9-]+|prod-[a-z0-9-]+)\b",
+        r"\b(?:"
+        r"dans\s+le\s+snapshot\s+boto3|boto3\s+indique|in\s+the\s+boto3\s+snapshot|boto3\s+shows|"
+        r"observ[eé]e?s?\s+sur\s+(?:le|la|l'|ce|notre)|observed\s+on\s+(?:the|this|our|my)|"
+        r"actuellement\s+(?:activ[eé]|d[eé]sactiv[eé]|expos[eé]|configur[eé]|ouvert|public|publique|chiffr[eé]|attach[eé])|"
+        r"currently\s+(?:enabled|disabled|exposed|configured|open|public|encrypted|attached)|"
+        r"sur\s+(?:notre|ce|le|mon)\s+compte(?:\s+aws)?|dans\s+(?:notre|ce|le|mon)\s+compte(?:\s+aws)?|"
+        r"on\s+(?:our|this|the|my)\s+(?:aws\s+)?account|in\s+(?:our|this|the|my)\s+(?:aws\s+)?account|"
+        r"ressource\s+r[eé]elle|live\s+resource|actual\s+configuration|configuration\s+r[eé]elle|"
+        r"tag\s+[a-z0-9_.-]+\s*=|status_extended\s+mentionne|blockpublicacls\s*=\s*(?:true|false)|"
+        r"minimumpasswordlength\s*=\s*\d+|is\s+attached\s+to|est\s+attach[eé]e?\s+[àa]"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    # Formulations FR génériques sur l'état d'une ressource (avec ou sans nom de ressource)
+    re.compile(
+        r"\b(?:le|ce|notre|mon)\s+(?:bucket|compartiment|volume|r[oô]le|groupe\s+de\s+s[eé]curit[eé]|trail|compte|snapshot)"
+        r"(?:\s+(?:de\s+production|de\s+prod|d'audit|s3|ec2|iam|kms|cloudtrail))?"
+        r"(?:\s+['\"]?[a-z0-9][a-z0-9._-]{1,}['\"]?)?"
+        r"\s+(?:est|n'est|sont|a|n'a|autorise|n'autorise|poss[eè]de|dispose|stocke|contient|indique|expose|permet|bloque)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:le\s+bucket|l'instance|le\s+volume|le\s+r[oô]le|la\s+cl[eé]|l'utilisateur)\s+"
-        r"[a-z0-9][a-z0-9._-]{2,}\s+(?:est|a|autorise|poss[eè]de|stocke|contient|indique)\b",
+        r"\b(?:l'|cette|notre|ma)\s*(?:instance|utilisateur|cl[eé](?:\s+kms)?|fonction\s+lambda|politique(?:\s+iam)?)"
+        r"(?:\s+(?:ec2|iam|kms|lambda))?"
+        r"(?:\s+['\"]?[a-z0-9][a-z0-9._-]{1,}['\"]?)?"
+        r"\s+(?:est|n'est|sont|a|n'a|autorise|n'autorise|poss[eè]de|dispose|stocke|contient|indique|expose|permet)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:l'acc[eè]s\s+public|le\s+chiffrement|la\s+rotation|le\s+mfa|le\s+versioning|la\s+journalisation)"
+        r"\s+(?:est|n'est)\s+(?:pas\s+)?(?:activ[eé]|d[eé]sactiv[eé]|public|publique|expos[eé]|ouvert|active|inactive|en\s+place)\b",
+        re.IGNORECASE,
+    ),
+    # Formulations FR/EN sur l'état concret de la politique de mot de passe IAM
+    re.compile(
+        r"\bla\s+politique\s+de\s+mot\s+de\s+passe(?:\s+iam)?(?:\s+du\s+compte)?"
+        r"\s+(?:n'expire\s+pas|ne\s+requiert\s+pas|n'exige\s+pas|est\s+|n'est\s+pas|a\s+une\s+longueur|autorise|permet)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the|this|our|my)\s+(?:(?:s3|ec2|iam|kms|cloudtrail|lambda)\s+)?"
+        r"(?:bucket|instance|volume|role|user|key|security\s+group|trail|function|account|password\s+policy)"
+        r"(?:\s+['\"]?[a-z0-9][a-z0-9._-]{1,}['\"]?)?"
+        r"\s+(?:is|isn't|are|has|have|allows?|does\s+not|doesn't|stores?|contains?|exposes?|enables?|disables?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:public\s+access|encryption|key\s+rotation|mfa|versioning|logging)"
+        r"\s+(?:is|isn't)\s+(?:currently\s+)?(?:not\s+)?(?:enabled|disabled|public|exposed|open|off|on|active|inactive|configured)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Motifs indiquant que l'énoncé définit un contrôle / référentiel ou une politique publique gérée par AWS (et non l'état privé d'un compte)
+_CONTROL_DEFINITION_CONTEXT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:le\s+contr[oô]le\s+prowler|ce\s+contr[oô]le\s+v[eé]rifie|d[eé]finition\s+prowler|"
+        r"prowler\s+check|this\s+check\s+(?:verifies|checks|ensures)|recommandation\s+cis|cis\s+benchmark|"
+        r"aws[-\s]managed\s+(?:iam\s+)?policy|politique\s+(?:iam\s+)?g[eé]r[eé]e\s+par\s+aws)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Identifiants concrets d'infrastructure / runtime qui forcent toujours le statut état réel AWS
+_HARD_LIVE_STATE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    _LIVE_AWS_STATE_PATTERNS[0],
+    _LIVE_AWS_STATE_PATTERNS[1],
+    _LIVE_AWS_STATE_PATTERNS[2],
 )
 
 # Motifs détectant qu'une affirmation prétend une obligation/impossibilité technique stricte AWS
 _AWS_TECHNICAL_MANDATE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:aws\s+(?:oblige|impose|interdit|bloque\s+toujours|emp[eê]che\s+techniquement|refuse\s+toujours)|"
-        r"techniquement\s+(?:obligatoire|impossible)\s+dans\s+aws|"
-        r"il\s+est\s+impossible\s+dans\s+aws\s+de\s+cr[eé]er|"
-        r"aws\s+requires\s+by\s+technical\s+constraint|technically\s+enforced\s+by\s+aws)\b",
+        r"\b(?:"
+        r"aws\s+(?:oblige|impose|interdit|requiert|exige|bloque\s+toujours|emp[eê]che\s+techniquement|refuse\s+toujours)|"
+        r"techniquement\s+(?:obligatoire|impossible|requis|exig[eé]|interdit)\s+(?:dans|par)\s+aws|"
+        r"(?:obligatoire|exig[eé]e?|interdite?|impos[eé]e?)\s+par\s+aws|"
+        r"il\s+est\s+impossible\s+(?:dans|avec)\s+aws\s+de\s+cr[eé]er|"
+        r"aws\s+(?:technically\s+)?(?:requires?|mandates?|enforces?|forbids?|prohibits?|disallows?)|"
+        r"(?:technically\s+)?(?:enforced|required|mandatory|forbidden|prohibited)\s+(?:by|in)\s+aws"
+        r")\b",
         re.IGNORECASE,
     ),
 )
@@ -162,6 +259,7 @@ class DocumentChunk:
     rule_id: Optional[str] = None
     section: Optional[str] = None
     tags: Tuple[str, ...] = field(default_factory=tuple)
+    authority_level: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.source_type not in ALLOWED_SOURCE_TYPES:
@@ -175,12 +273,22 @@ class DocumentChunk:
             raise ValueError("content ne peut pas être vide.")
         if not self.reference or not self.reference.strip():
             raise ValueError("reference doit être renseignée pour garantir la traçabilité.")
+        if self.authority_level is None:
+            object.__setattr__(
+                self, "authority_level", SOURCE_AUTHORITY_LEVELS[self.source_type]
+            )
+        elif self.authority_level not in ALLOWED_AUTHORITY_LEVELS:
+            raise ValueError(
+                f"Niveau d'autorité non autorisé : '{self.authority_level}'. "
+                f"Attendu parmi {sorted(ALLOWED_AUTHORITY_LEVELS)}."
+            )
 
     def to_trace_dict(self, relevance_score: Optional[float] = None) -> Dict[str, Any]:
         """Sérialise la référence et l'extrait documentaire pour le résultat du RAG."""
         payload: Dict[str, Any] = {
             "doc_id": self.doc_id,
             "source_type": self.source_type,
+            "authority_level": self.authority_level,
             "title": self.title,
             "reference": self.reference,
             "section": self.section,
@@ -265,6 +373,7 @@ class KnowledgeBase:
                     rule_id=_optional_clean_str(rec.get("rule_id")),
                     section=_optional_clean_str(rec.get("section")),
                     tags=tags,
+                    authority_level=_optional_clean_str(rec.get("authority_level")),
                 )
             )
         return cls(parsed, min_relevance_score=min_relevance_score)
@@ -358,13 +467,92 @@ class KnowledgeBase:
 # ---------------------------------------------------------------------------
 
 
-def extract_claims_from_alert(alert: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Identifie précisément les affirmations à soumettre au RAG pour une alerte.
+def _resolve_control_claim_with_proper_polarity(
+    *,
+    llm_claim: Optional[str],
+    reported_mismatch: Optional[str],
+    llm_summary: Optional[str],
+    control_name: Optional[str],
+) -> Tuple[Optional[str], str, bool]:
+    """Résout l'énoncé exact à soumettre au RAG pour ``CONTROL_MISINTERPRETATION`` sans inverser la polarité."""
+    if llm_claim:
+        return llm_claim, "llm_claim", False
 
-    Examine ``alert_type``, ``description``, ``evidence_to_verify`` et
-    ``evidence_context`` afin de produire une liste ordonnée et dédupliquée
-    d'affirmations typées.
-    """
+    ctrl_label = control_name or "Prowler"
+
+    if reported_mismatch:
+        fr_match = re.search(
+            r"\b(?:le\s+llm|l'[eé]valuation|la\s+proposition)\s+"
+            r"(?:interpr[eè]te(?:\s+[àa]\s+tort)?|confond|consid[eè]re|traite)\s+"
+            r"(?:le\s+contr[oô]le(?:\s+[^\s]+)?\s+)?(?:comme\s+)?(?:une\s+v[eé]rification\s+(?:de\s+l'|du\s+|de\s+|d')?)?"
+            r"(.+?)\s+(?:alors\s+que|tandis\s+que|au\s+lieu\s+de|contrairement\s+[àa])\b",
+            reported_mismatch,
+            flags=re.IGNORECASE,
+        )
+        if fr_match:
+            wrong_topic = fr_match.group(1).strip(" .,:;'\"")
+            if wrong_topic:
+                prefix = "l'" if re.match(r"^[aeiouyéèêàâîïôûh]", wrong_topic, re.IGNORECASE) else ""
+                if re.match(r"^(?:le|la|les|l'|un|une|des)\b", wrong_topic, re.IGNORECASE):
+                    prefix = ""
+                return (
+                    f"Le contrôle Prowler {ctrl_label} vérifie {prefix}{wrong_topic}.",
+                    "extracted_llm_hypothesis",
+                    False,
+                )
+
+        en_match = re.search(
+            r"\b(?:the\s+llm|llm|proposal)\s+"
+            r"(?:misinterprets|interprets|treats|considers)\s+"
+            r"(?:the\s+(?:control|check)(?:\s+[^\s]+)?\s+)?as\s+(?:checking\s+|verifying\s+|a\s+check\s+for\s+)?"
+            r"(.+?)\s+(?:whereas|while|instead\s+of|contrary\s+to)\b",
+            reported_mismatch,
+            flags=re.IGNORECASE,
+        )
+        if en_match:
+            wrong_topic = en_match.group(1).strip(" .,:;'\"")
+            if wrong_topic:
+                return (
+                    f"Prowler check {ctrl_label} verifies {wrong_topic}.",
+                    "extracted_llm_hypothesis",
+                    False,
+                )
+
+        is_meta_mismatch = bool(
+            re.search(
+                r"\b(?:mauvaise\s+interpr[eé]tation|interpr[eé]tation\s+erron[eé]e|"
+                r"incoh[eé]rence\s+entre\s+l'interpr[eé]tation\s+du\s+llm|"
+                r"le\s+llm\s+(?:interpr[eè]te|confond|pr[eé]sente|conclut)|"
+                r"control\s+misinterpretation|the\s+llm\s+misinterprets)\b",
+                reported_mismatch,
+                flags=re.IGNORECASE,
+            )
+        )
+        if is_meta_mismatch:
+            quoted = re.findall(r'"([^"]+)"|«\s*([^»]+?)\s*»', reported_mismatch)
+            for q_pair in quoted:
+                candidate_quote = (q_pair[0] or q_pair[1]).strip()
+                if candidate_quote:
+                    return candidate_quote, "quoted_llm_claim", False
+            if llm_summary:
+                return llm_summary, "llm_global_summary", False
+            return reported_mismatch, "unresolvable_meta_mismatch", True
+
+        return reported_mismatch, "control_mismatch", False
+
+    if llm_summary:
+        return llm_summary, "llm_global_summary", False
+
+    return None, "none", False
+
+
+def _is_short_context_metadata(text: str) -> bool:
+    """Détecte une métadonnée scalaire courte d'événement (ex. ``severity: LOW``, ``status_code: FAIL``)."""
+    return _SHORT_CONTEXT_METADATA_PATTERN.match(text) is not None
+
+
+def extract_claims_from_alert(alert: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Identifie précisément les affirmations à soumettre au RAG pour une alerte."""
     alert_type = _optional_clean_str(alert.get("alert_type")) or ""
     description = _optional_clean_str(alert.get("description")) or ""
     rule_id = _optional_clean_str(alert.get("rule_id"))
@@ -379,6 +567,7 @@ def extract_claims_from_alert(alert: Mapping[str, Any]) -> List[Dict[str, Any]]:
         origin: str,
         axis: Optional[str] = None,
         control_name: Optional[str] = None,
+        is_unresolvable_meta_mismatch: bool = False,
     ) -> None:
         cleaned = text.strip()
         if not cleaned:
@@ -395,6 +584,8 @@ def extract_claims_from_alert(alert: Mapping[str, Any]) -> List[Dict[str, Any]]:
                 "axis": axis,
                 "control_name": control_name,
                 "rule_id": rule_id,
+                "is_short_context_metadata": _is_short_context_metadata(cleaned),
+                "is_unresolvable_meta_mismatch": is_unresolvable_meta_mismatch,
                 "requires_live_aws_state": _claim_requires_live_aws_state(cleaned),
                 "claims_aws_technical_mandate": _claim_asserts_aws_technical_mandate(cleaned),
             }
@@ -418,31 +609,57 @@ def extract_claims_from_alert(alert: Mapping[str, Any]) -> List[Dict[str, Any]]:
             for item in evidences:
                 if isinstance(item, Mapping):
                     ctrl_name = _optional_clean_str(item.get("control_name")) or rule_id
-                    mismatch = _optional_clean_str(item.get("reported_mismatch"))
-                    summary = _optional_clean_str(item.get("llm_global_summary"))
-                    if mismatch:
-                        _add_claim(
-                            mismatch,
-                            origin="control_mismatch",
+                    resolved_text, resolved_origin, is_meta = (
+                        _resolve_control_claim_with_proper_polarity(
+                            llm_claim=_optional_clean_str(item.get("llm_claim")),
+                            reported_mismatch=_optional_clean_str(item.get("reported_mismatch")),
+                            llm_summary=_optional_clean_str(item.get("llm_global_summary")),
                             control_name=ctrl_name,
                         )
-                    elif summary:
+                    )
+                    if resolved_text:
                         _add_claim(
-                            summary,
-                            origin="llm_global_summary",
+                            resolved_text,
+                            origin=resolved_origin,
                             control_name=ctrl_name,
+                            is_unresolvable_meta_mismatch=is_meta,
                         )
                 elif isinstance(item, str):
-                    _add_claim(item, origin="evidence_to_verify", control_name=rule_id)
+                    ctrl_name = _optional_clean_str(alert.get("control_name")) or rule_id
+                    resolved_text, resolved_origin, is_meta = (
+                        _resolve_control_claim_with_proper_polarity(
+                            llm_claim=None,
+                            reported_mismatch=item,
+                            llm_summary=None,
+                            control_name=ctrl_name,
+                        )
+                    )
+                    if resolved_text:
+                        _add_claim(
+                            resolved_text,
+                            origin=resolved_origin,
+                            control_name=ctrl_name,
+                            is_unresolvable_meta_mismatch=is_meta,
+                        )
         if not claims and description:
-            _add_claim(
-                description,
-                origin="alert_description",
-                control_name=_optional_clean_str(alert.get("control_name")) or rule_id,
+            ctrl_name = _optional_clean_str(alert.get("control_name")) or rule_id
+            resolved_text, resolved_origin, is_meta = (
+                _resolve_control_claim_with_proper_polarity(
+                    llm_claim=None,
+                    reported_mismatch=description,
+                    llm_summary=None,
+                    control_name=ctrl_name,
+                )
             )
+            if resolved_text:
+                _add_claim(
+                    resolved_text,
+                    origin=resolved_origin,
+                    control_name=ctrl_name,
+                    is_unresolvable_meta_mismatch=is_meta,
+                )
 
     else:
-        # CONTRADICTION ou autre alerte routée RAG
         if isinstance(evidences, list):
             for item in evidences:
                 if isinstance(item, str):
@@ -539,11 +756,53 @@ def verify_alert_with_rag(
             "claim_evaluations": [],
         }
 
-    # Recherche documentaire par affirmation
+    verification_limits: List[str] = [
+        "La vérification RAG porte uniquement sur les connaissances techniques et définitions "
+        "documentaires, jamais sur la configuration réelle en vigueur sur le compte AWS."
+    ]
+
+    # Garde-fou 1 (exécuté AVANT toute recherche documentaire et AVANT tout appel LLM) :
+    # une affirmation portant sur l'état réel d'une ressource ou d'un compte AWS ne peut
+    # jamais être confirmée ou réfutée par la seule documentation générale.
     retrieved_by_claim: Dict[str, List[Tuple[DocumentChunk, float]]] = {}
     all_retrieved_chunks: Dict[str, Tuple[DocumentChunk, float]] = {}
+    document_claims: List[Dict[str, Any]] = []
+
+    has_substantive_claims = any(not c.get("is_short_context_metadata") for c in claims)
 
     for claim in claims:
+        if claim.get("is_short_context_metadata"):
+            _append_unique(
+                verification_limits,
+                (
+                    f"Métadonnée courte de contexte '{claim['claim_text']}' ignorée par la recherche "
+                    "documentaire RAG (relève du formatage littéral de l'événement et non d'une règle technique)."
+                ),
+            )
+            continue
+
+        if claim.get("is_unresolvable_meta_mismatch"):
+            _append_unique(
+                verification_limits,
+                (
+                    f"Énoncé méta de mauvaise interprétation sans affirmation LLM isolable "
+                    f"('{claim['claim_text']}') : maintien prudent en INCONCLUSIVE pour éviter "
+                    "toute inversion de polarité."
+                ),
+            )
+            continue
+
+        if claim["requires_live_aws_state"]:
+            _append_unique(
+                verification_limits,
+                (
+                    f"L'affirmation '{claim['claim_text']}' porte sur l'état réel d'une ressource ou "
+                    "d'un snapshot AWS : la documentation générale ne peut pas prouver la "
+                    "configuration effective du compte (aucune recherche ni appel LLM effectué)."
+                ),
+            )
+            continue
+
         cid = claim["claim_id"]
         query_parts = [claim["claim_text"]]
         if claim.get("control_name"):
@@ -558,24 +817,21 @@ def verify_alert_with_rag(
             top_k=top_k_per_claim,
         )
         retrieved_by_claim[cid] = matches
+        if matches:
+            document_claims.append(claim)
         for chunk, score in matches:
             prev = all_retrieved_chunks.get(chunk.doc_id)
             if prev is None or score > prev[1]:
                 all_retrieved_chunks[chunk.doc_id] = (chunk, score)
 
-    # Évaluation des affirmations (callback LLM simulé/injecté ou évaluateur lexical déterministe)
-    verification_limits: List[str] = [
-        "La vérification RAG porte uniquement sur les connaissances techniques et définitions "
-        "documentaires, jamais sur la configuration réelle en vigueur sur le compte AWS."
-    ]
-
+    # Évaluation des seules affirmations techniques disposant d'au moins un passage pertinent
     llm_evaluations_map: Optional[Dict[str, Dict[str, Any]]] = None
-    if llm_verifier is not None:
+    if llm_verifier is not None and document_claims:
         llm_evaluations_map, llm_error = _invoke_and_parse_llm_verifier(
             llm_verifier=llm_verifier,
             alert=alert,
             evidence_context=evidence_context,
-            claims=claims,
+            claims=document_claims,
             retrieved_by_claim=retrieved_by_claim,
         )
         if llm_error:
@@ -594,15 +850,43 @@ def verify_alert_with_rag(
         matches = retrieved_by_claim.get(cid, [])
         valid_chunk_map = {chunk.doc_id: (chunk, score) for chunk, score in matches}
 
-        # Garde-fou 1 : une affirmation décrivant l'état réel d'une ressource AWS
-        # ne peut jamais être confirmée ou réfutée par la seule documentation.
+        # Garde-fou 0 : métadonnée courte de contexte (ex. "severity: LOW")
+        if claim.get("is_short_context_metadata"):
+            meta_eval = {
+                "claim_id": cid,
+                "claim": claim_text,
+                "axis": claim.get("axis"),
+                "verdict": VERDICT_INCONCLUSIVE,
+                "is_context_metadata": True,
+                "explanation": (
+                    "Métadonnée scalaire courte du contexte d'événement (non vérifiable par documentation générale)."
+                ),
+                "supporting_doc_ids": [],
+            }
+            claim_evaluations.append(meta_eval)
+            if not has_substantive_claims:
+                unverifiable_claims.append(meta_eval)
+            continue
+
+        # Garde-fou 0-bis : méta-constat de mauvaise interprétation non décomposable
+        if claim.get("is_unresolvable_meta_mismatch"):
+            eval_item = {
+                "claim_id": cid,
+                "claim": claim_text,
+                "axis": claim.get("axis"),
+                "verdict": VERDICT_INCONCLUSIVE,
+                "explanation": (
+                    "Constat méta de mauvaise interprétation sans proposition LLM isolable : "
+                    "maintenu en INCONCLUSIVE pour empêcher une confirmation inversée."
+                ),
+                "supporting_doc_ids": [],
+            }
+            unverifiable_claims.append(eval_item)
+            claim_evaluations.append(eval_item)
+            continue
+
+        # Garde-fou 1 (déjà filtré avant recherche/LLM) : restitution en ordre d'origine
         if claim["requires_live_aws_state"]:
-            limit_msg = (
-                f"L'affirmation '{claim_text}' porte sur l'état réel d'une ressource ou "
-                "d'un snapshot AWS : la documentation générale ne peut pas prouver la "
-                "configuration effective du compte."
-            )
-            _append_unique(verification_limits, limit_msg)
             eval_item = {
                 "claim_id": cid,
                 "claim": claim_text,
@@ -657,12 +941,22 @@ def verify_alert_with_rag(
             claim_evaluations.append(eval_item)
             continue
 
-        # Obtention de l'évaluation brute (LLM validé ou heuristique documentaire déterministe)
+        # Obtention de l'évaluation brute (LLM validé ou heuristique documentaire déterministe conservatrice)
         if llm_evaluations_map is not None:
             raw_eval = llm_evaluations_map[cid]
             verdict = raw_eval["verdict"]
             explanation = raw_eval["explanation"]
-            cited_ids = [d for d in raw_eval["doc_ids"] if d in valid_chunk_map]
+            raw_cited_ids = raw_eval["doc_ids"]
+            invalid_doc_ids = [d for d in raw_cited_ids if d not in valid_chunk_map]
+            if invalid_doc_ids:
+                _append_unique(
+                    verification_limits,
+                    (
+                        f"Référence(s) documentaire(s) non pertinente(s) ou inventée(s) écartée(s) "
+                        f"pour '{cid}' : {', '.join(invalid_doc_ids)}."
+                    ),
+                )
+            cited_ids = list(dict.fromkeys(d for d in raw_cited_ids if d in valid_chunk_map))
             if raw_eval.get("conflicting_sources"):
                 has_conflicting_sources = True
         else:
@@ -674,7 +968,7 @@ def verify_alert_with_rag(
                 has_conflicting_sources = True
                 _append_unique(
                     verification_limits,
-                    f"Sources documentaires contradictoires détectées pour l'affirmation : '{claim_text}'.",
+                    f"Sources documentaires contradictoires ou nuancées détectées pour l'affirmation : '{claim_text}'.",
                 )
 
         # Garde-fou 4 : un verdict CONFIRMED ou REFUTED doit obligatoirement s'appuyer
@@ -689,19 +983,26 @@ def verify_alert_with_rag(
                 "Verdict ramené à INCONCLUSIVE faute de référence documentaire pertinente traçable."
             )
 
-        # Garde-fou 5 : ne pas confondre une recommandation CIS Benchmark avec une obligation technique AWS
-        if verdict == VERDICT_CONFIRMED and claim["claims_aws_technical_mandate"]:
-            cited_source_types = {valid_chunk_map[d][0].source_type for d in cited_ids}
-            if cited_source_types == {SOURCE_CIS_BENCHMARK}:
+        # Garde-fou 5 : distinguer autorité technique AWS, définition Prowler et recommandation CIS.
+        # Ni CIS_BENCHMARK (BEST_PRACTICE) ni PROWLER_CONTROL (CONTROL_DEFINITION) — même combinés —
+        # ne peuvent confirmer ou réfuter seuls une prétendue obligation/contrainte technique AWS.
+        if verdict in (VERDICT_CONFIRMED, VERDICT_REFUTED) and claim["claims_aws_technical_mandate"]:
+            cited_authorities = {
+                valid_chunk_map[d][0].authority_level
+                or SOURCE_AUTHORITY_LEVELS.get(valid_chunk_map[d][0].source_type)
+                for d in cited_ids
+            }
+            if AUTHORITY_TECHNICAL_BEHAVIOR not in cited_authorities:
                 _append_unique(
                     verification_limits,
-                    "Une recommandation CIS Benchmark ne constitue pas une obligation ou "
-                    "contrainte technique du moteur AWS : confirmation refusée sans source AWS officielle.",
+                    "Une recommandation CIS Benchmark ou une définition de contrôle Prowler "
+                    "ne constitue pas une obligation ou contrainte technique du moteur AWS : "
+                    "verdict refusé sans source AWS_OFFICIAL (TECHNICAL_BEHAVIOR).",
                 )
                 verdict = VERDICT_INCONCLUSIVE
                 explanation = (
                     "Les sources citées relèvent uniquement de bonnes pratiques CIS Benchmark "
-                    "et ne prouvent pas une obligation technique imposée par AWS."
+                    "et/ou de définitions Prowler, sans source technique officielle AWS."
                 )
 
         used_doc_ids.update(cited_ids)
@@ -824,9 +1125,11 @@ def verify_agent4_alerts(
                 alert["verification_required"] = False
                 alert["human_review_required"] = False
             elif verdict == VERDICT_REFUTED:
+                # Une alerte réfutée par la documentation n'est pas résolue :
+                # elle reste en attente de revue humaine / réévaluation Agent 3.
                 alert["alert_status"] = ALERT_STATUS_RAG_REFUTED
-                alert["verification_required"] = False
-                alert["human_review_required"] = False
+                alert["verification_required"] = True
+                alert["human_review_required"] = True
             else:
                 # INCONCLUSIVE : le RAG n'a pas pu trancher -> escalade prudente vers revue humaine
                 alert["alert_status"] = ALERT_STATUS_RAG_INCONCLUSIVE
@@ -917,13 +1220,16 @@ def _refresh_assessment_status_after_rag(assessment: Dict[str, Any]) -> None:
 
     assessment["requires_human_review"] = requires_human
 
-    if has_inconclusive_blocker or has_refuted:
+    if has_pending_automated:
+        assessment["assessment_status"] = ASSESSMENT_STATUS_PENDING_VERIFICATION
+        if reasons:
+            assessment["inconclusive_reason"] = " ; ".join(reasons)
+        else:
+            assessment.pop("inconclusive_reason", None)
+    elif has_inconclusive_blocker or has_refuted:
         assessment["assessment_status"] = ASSESSMENT_STATUS_INCONCLUSIVE
         if reasons:
             assessment["inconclusive_reason"] = " ; ".join(reasons)
-    elif has_pending_automated:
-        assessment["assessment_status"] = ASSESSMENT_STATUS_PENDING_VERIFICATION
-        assessment.pop("inconclusive_reason", None)
     else:
         assessment["assessment_status"] = ASSESSMENT_STATUS_VALIDATED
         assessment.pop("inconclusive_reason", None)
@@ -987,42 +1293,92 @@ def _invoke_and_parse_llm_verifier(
         return None, "Réponse LLM incomplète ('claim_evaluations' absent ou vide) : repli en INCONCLUSIVE."
 
     parsed_map: Dict[str, Dict[str, Any]] = {}
-    partial_warning: Optional[str] = None
+    seen_claim_ids: Set[str] = set()
+    duplicate_claim_ids: Set[str] = set()
+    partial_warnings: List[str] = []
 
     for entry in raw_evals:
         if not isinstance(entry, Mapping):
-            partial_warning = "Certaines entrées de 'claim_evaluations' du LLM étaient malformées."
+            _append_unique(
+                partial_warnings,
+                "Certaines entrées de 'claim_evaluations' du LLM étaient malformées.",
+            )
             continue
 
         cid = _optional_clean_str(entry.get("claim_id"))
         verdict = (_optional_clean_str(entry.get("verdict")) or "").upper()
         explanation = _optional_clean_str(entry.get("explanation") or entry.get("justification"))
         raw_docs = entry.get("supporting_doc_ids")
-        if raw_docs is None:
+        if raw_docs is None and "doc_ids" in entry:
             raw_docs = entry.get("doc_ids")
 
         if not cid or verdict not in VALID_VERDICTS or not explanation:
-            partial_warning = (
-                "Entrée LLM incomplète (claim_id, verdict valide ou explication manquants)."
+            _append_unique(
+                partial_warnings,
+                "Entrée LLM incomplète (claim_id, verdict valide ou explication manquants).",
             )
             continue
 
-        doc_ids = (
-            [str(d).strip() for d in raw_docs if isinstance(d, str) and d.strip()]
-            if isinstance(raw_docs, list)
-            else []
-        )
+        if cid in seen_claim_ids:
+            duplicate_claim_ids.add(cid)
+            parsed_map.pop(cid, None)
+            _append_unique(
+                partial_warnings,
+                f"Réponse LLM ambiguë : 'claim_id' dupliqué ('{cid}') -> repli en INCONCLUSIVE.",
+            )
+            continue
+        seen_claim_ids.add(cid)
+
+        # Validation stricte de conflicting_sources (éviter bool("false") == True)
+        conflicting_flag = False
+        if "conflicting_sources" in entry and entry.get("conflicting_sources") is not None:
+            raw_conflict = entry.get("conflicting_sources")
+            if not isinstance(raw_conflict, bool):
+                _append_unique(
+                    partial_warnings,
+                    f"Champ 'conflicting_sources' invalide pour '{cid}' (booléen attendu) -> repli en INCONCLUSIVE.",
+                )
+                continue
+            conflicting_flag = raw_conflict
+
+        # Validation stricte de supporting_doc_ids / doc_ids
+        doc_ids: List[str] = []
+        if raw_docs is not None:
+            if not isinstance(raw_docs, list):
+                _append_unique(
+                    partial_warnings,
+                    f"Champ 'supporting_doc_ids' invalide pour '{cid}' (liste attendue) ; références ignorées.",
+                )
+            else:
+                for item in raw_docs:
+                    if isinstance(item, str) and item.strip():
+                        doc_ids.append(item.strip())
+                    else:
+                        _append_unique(
+                            partial_warnings,
+                            f"Entrée non textuelle ou vide dans 'supporting_doc_ids' pour '{cid}' ignorée.",
+                        )
+
         parsed_map[cid] = {
             "verdict": verdict,
             "explanation": explanation,
             "doc_ids": doc_ids,
-            "conflicting_sources": bool(entry.get("conflicting_sources", False)),
+            "conflicting_sources": conflicting_flag,
         }
 
-    if not parsed_map:
-        return None, "Aucune évaluation d'affirmation valide dans la réponse LLM : repli en INCONCLUSIVE."
+    if duplicate_claim_ids:
+        for dup_id in duplicate_claim_ids:
+            parsed_map.pop(dup_id, None)
 
-    return parsed_map, partial_warning
+    combined_warning = " ; ".join(partial_warnings) if partial_warnings else None
+    if not parsed_map:
+        msg = (
+            combined_warning
+            or "Aucune évaluation d'affirmation valide dans la réponse LLM : repli en INCONCLUSIVE."
+        )
+        return None, msg
+
+    return parsed_map, combined_warning
 
 
 _NEGATION_TOKENS: Set[str] = {
@@ -1032,46 +1388,62 @@ _NEGATION_TOKENS: Set[str] = {
 }
 
 
+_NUANCE_OR_CLAUSE_NEGATION_PATTERN = re.compile(
+    r"\b(?:sans|without|sauf|except|unless|seulement\s+si|uniquement(?:\s+si)?|"
+    r"only(?:\s+(?:if|when))?|mais|however|contrairement|myth|faux|incorrect|errone)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_negation_polarity(text: str) -> bool:
-    """Détecte la polarité négative principale d'un énoncé court."""
+    """Détecte la polarité négative principale d'un énoncé court sans faux positif ('n'importe')."""
     lowered = _strip_accents(text.lower())
+    # Évite le faux positif courant sur "n'importe"
+    lowered = re.sub(r"\bn'importe\b", "", lowered)
     if re.search(
-        r"\b(?:n'[a-z]+|ne\s+\w+\s+pas|n'est\s+pas|ne\s+sont\s+pas|"
-        r"is\s+not|are\s+not|does\s+not|do\s+not|cannot|can't|never|jamais|aucune?)\b",
+        r"\b(?:n'(?!est\s+autre)[a-z]+\s+pas|ne\s+(?:\w+\s+){1,2}(?:pas|plus|jamais|aucune?)|"
+        r"n'est\s+pas|ne\s+sont\s+pas|non\s+(?:autorise|active|chiffre|supporte|requis|configure)|"
+        r"is\s+not|are\s+not|does\s+not|do\s+not|not\s+(?:enabled|allowed|required|supported|encrypted)|"
+        r"cannot|can't|never|jamais|aucune?)\b",
         lowered,
     ):
         return True
     tokens = set(re.findall(r"[a-z0-9_]+", lowered))
-    return bool(tokens & {"disabled", "desactive", "interdit", "impossible", "false", "faux"})
+    return bool(tokens & {"disabled", "desactive", "interdit", "impossible", "false", "faux", "unencrypted"})
 
 
 def _deterministic_compare_claim_with_chunks(
     claim_text: str,
     matches: Sequence[Tuple[DocumentChunk, float]],
 ) -> Dict[str, Any]:
-    """Compare de manière déterministe une affirmation technique aux passages retenus.
+    """Compare de manière STRICTEMENT CONSERVATRICE une affirmation aux passages retenus.
 
-    Utilisé lorsque aucun callback LLM externe n'est injecté (ex. exécution 100 %
-    hors-ligne sans clé API). Ne conclut ``CONFIRMED`` ou ``REFUTED`` que sur
-    recouvrement conceptuel fort ; en cas de divergence entre sources ou de
-    couverture partielle, retourne ``INCONCLUSIVE``.
+    Utilisé lorsque aucun callback LLM externe n'est injecté (mode hors-ligne).
+    Règles de prudence :
+    - Une simple similarité lexicale ou une différence de polarité sur une phrase
+      complexe/nuancée ne produit jamais ``CONFIRMED`` ni ``REFUTED``.
+    - Toute nuance ou contradiction intra-document ou inter-documents produit
+      ``INCONCLUSIVE`` avec ``conflicting_sources=True``.
+    - Sans correspondance très forte et non ambiguë, retourne ``INCONCLUSIVE``.
     """
     claim_tokens = _tokenize(claim_text) - _NEGATION_TOKENS
-    if not claim_tokens:
+    if len(claim_tokens) < 3:
         return {
             "verdict": VERDICT_INCONCLUSIVE,
-            "explanation": "Affirmation trop courte ou générique pour conclure.",
+            "explanation": "Affirmation trop courte ou générique pour conclure sans vérificateur sémantique.",
             "doc_ids": [],
             "conflicting_sources": False,
         }
 
+    claim_norm = _strip_accents(claim_text.lower())
+    claim_has_complex_clause = bool(_NUANCE_OR_CLAUSE_NEGATION_PATTERN.search(claim_norm))
     claim_neg = _has_negation_polarity(claim_text)
 
     supporting_ids: List[str] = []
     refuting_ids: List[str] = []
+    ambiguous_ids: List[str] = []
 
     for chunk, _ in matches:
-        # Découpage du passage en phrases pour localiser précisément l'accord ou la contradiction
         sentences = [
             s.strip()
             for s in re.split(r"(?<=[.!?])\s+|\n+", chunk.content)
@@ -1081,55 +1453,82 @@ def _deterministic_compare_claim_with_chunks(
         chunk_supports = False
         chunk_refutes = False
 
+        chunk_context_tokens = _tokenize(
+            " ".join(
+                part
+                for part in (
+                    chunk.title,
+                    chunk.rule_id or "",
+                    "prowler" if chunk.source_type == SOURCE_PROWLER_CONTROL else "",
+                )
+                if part
+            )
+        ) - _NEGATION_TOKENS
+
         for sentence in sentences:
-            sent_tokens = _tokenize(sentence) - _NEGATION_TOKENS
-            if not sent_tokens:
+            raw_sent_tokens = _tokenize(sentence) - _NEGATION_TOKENS
+            if not raw_sent_tokens:
                 continue
+            # Exige au moins 3 termes propres dans la phrase elle-même avant d'y associer
+            # le titre/rule_id du document (résout l'anaphore "Ce contrôle..." sans bruit).
+            if len(claim_tokens & raw_sent_tokens) >= 3:
+                sent_tokens = raw_sent_tokens | chunk_context_tokens
+            else:
+                sent_tokens = raw_sent_tokens
             overlap = claim_tokens & sent_tokens
             coverage = len(overlap) / len(claim_tokens)
 
-            # Seuil exigeant pour éviter toute conclusion sur un passage vaguement lié
-            if coverage < 0.50 and len(overlap) < 4:
+            # Seuil élevé pour écarter tout passage seulement vaguement apparenté
+            if coverage < 0.70 or len(overlap) < 4:
                 continue
 
+            sent_norm = _strip_accents(sentence.lower())
             sent_neg = _has_negation_polarity(sentence)
-            explicit_contradiction_marker = bool(
-                re.search(
-                    r"\b(?:contrairement|faux|incorrect|erron[eé]|myth|contrary\s+to|does\s+not\s+mean)\b",
-                    sentence,
-                    flags=re.IGNORECASE,
-                )
-            )
+            sent_has_nuance = bool(_NUANCE_OR_CLAUSE_NEGATION_PATTERN.search(sent_norm))
 
-            if explicit_contradiction_marker or (claim_neg != sent_neg):
-                chunk_refutes = True
-            else:
+            # Phrase complexe ou nuancée -> trop risqué pour un comparateur lexical
+            if claim_has_complex_clause or sent_has_nuance:
                 chunk_supports = True
+                chunk_refutes = True
+                continue
 
-        # Dans un même passage officiel cohérent, une phrase de réfutation explicite
-        # ("ne supprime pas...", "contrairement à...") suivie d'une phrase explicative
-        # de remédiation constitue une réfutation nette du document (et non un conflit
-        # entre deux sources distinctes). Les conflits sont évalués entre documents distincts.
-        if chunk_refutes:
+            if claim_neg != sent_neg:
+                # Une négation directe avec très fort recouvrement constitue une réfutation candidate
+                if coverage >= 0.75 and len(overlap) >= 5:
+                    chunk_refutes = True
+                else:
+                    chunk_supports = True
+                    chunk_refutes = True
+            else:
+                # Confirmation uniquement si la quasi-totalité des termes clés est retrouvée
+                if coverage >= 0.80 and len(overlap) >= 5:
+                    chunk_supports = True
+
+        # Ne jamais laisser une réfutation écraser silencieusement un support dans le même chunk
+        if chunk_supports and chunk_refutes:
+            ambiguous_ids.append(chunk.doc_id)
+        elif chunk_refutes:
             refuting_ids.append(chunk.doc_id)
         elif chunk_supports:
             supporting_ids.append(chunk.doc_id)
 
-    if supporting_ids and refuting_ids:
+    if ambiguous_ids or (supporting_ids and refuting_ids):
+        conflict_docs = list(dict.fromkeys(supporting_ids + refuting_ids + ambiguous_ids))
+        has_inter_conflict = bool(supporting_ids and refuting_ids)
         return {
             "verdict": VERDICT_INCONCLUSIVE,
             "explanation": (
-                "Les sources documentaires récupérées présentent des éléments "
-                "contradictoires ou nuancés qui ne permettent pas de trancher."
+                "Les passages récupérés présentent des formulations contradictoires ou nuancées ; "
+                "l'analyse déterministe conservatrice maintient le verdict à INCONCLUSIVE."
             ),
-            "doc_ids": list(dict.fromkeys(supporting_ids + refuting_ids)),
-            "conflicting_sources": True,
+            "doc_ids": conflict_docs,
+            "conflicting_sources": has_inter_conflict,
         }
 
     if refuting_ids:
         return {
             "verdict": VERDICT_REFUTED,
-            "explanation": "L'affirmation est contredite par la documentation technique de référence.",
+            "explanation": "L'affirmation est directement contredite par la documentation technique de référence.",
             "doc_ids": list(dict.fromkeys(refuting_ids)),
             "conflicting_sources": False,
         }
@@ -1137,7 +1536,7 @@ def _deterministic_compare_claim_with_chunks(
     if supporting_ids:
         return {
             "verdict": VERDICT_CONFIRMED,
-            "explanation": "L'affirmation est soutenue par la documentation technique de référence.",
+            "explanation": "L'affirmation est directement soutenue par la documentation technique de référence.",
             "doc_ids": list(dict.fromkeys(supporting_ids)),
             "conflicting_sources": False,
         }
@@ -1145,8 +1544,8 @@ def _deterministic_compare_claim_with_chunks(
     return {
         "verdict": VERDICT_INCONCLUSIVE,
         "explanation": (
-            "Les passages récupérés mentionnent le sujet mais ne contiennent pas "
-            "d'élément suffisant pour confirmer ou réfuter précisément l'affirmation."
+            "Les passages récupérés ne présentent pas de correspondance suffisamment forte et "
+            "non ambiguë pour confirmer ou réfuter l'affirmation."
         ),
         "doc_ids": [],
         "conflicting_sources": False,
@@ -1160,7 +1559,15 @@ def _aggregate_claim_verdicts(
     unverifiable_claims: Sequence[Mapping[str, Any]],
     has_conflicting_sources: bool,
 ) -> Tuple[str, str]:
-    """Agrège les conclusions par affirmation en un verdict global d'alerte prudent."""
+    """Agrège les conclusions par affirmation en un verdict global strictement prudent.
+
+    Règles :
+    - Sources contradictoires -> ``INCONCLUSIVE``.
+    - Toutes les affirmations ``CONFIRMED`` -> ``CONFIRMED``.
+    - Toutes les affirmations ``REFUTED`` -> ``REFUTED``.
+    - Tout mélange de verdicts ou présence d'au moins une affirmation ``INCONCLUSIVE``
+      -> ``INCONCLUSIVE`` (les verdicts individuels sont intégralement conservés).
+    """
     total = len(confirmed_claims) + len(refuted_claims) + len(unverifiable_claims)
 
     if has_conflicting_sources:
@@ -1178,34 +1585,16 @@ def _aggregate_claim_verdicts(
     if refuted_claims and not confirmed_claims and not unverifiable_claims:
         return (
             VERDICT_REFUTED,
-            f"Les {total} affirmation(s) examinée(s) sont contredites par la documentation officielle.",
+            f"Les {total} affirmation(s) examinée(s) sont contredites par la documentation pertinente.",
         )
 
-    if refuted_claims and confirmed_claims:
-        return (
-            VERDICT_REFUTED,
-            (
-                f"Conclusions mixtes comportant au moins une affirmation contredite par la "
-                f"documentation ({len(refuted_claims)} réfutée(s), {len(confirmed_claims)} "
-                f"confirmée(s), {len(unverifiable_claims)} non vérifiable(s))."
-            ),
-        )
-
-    if refuted_claims and unverifiable_claims:
-        return (
-            VERDICT_REFUTED,
-            (
-                f"Au moins une affirmation est formellement contredite par la documentation "
-                f"({len(refuted_claims)} réfutée(s), {len(unverifiable_claims)} non vérifiable(s))."
-            ),
-        )
-
-    if confirmed_claims and unverifiable_claims:
+    if (confirmed_claims and refuted_claims) or (unverifiable_claims and (confirmed_claims or refuted_claims)):
         return (
             VERDICT_INCONCLUSIVE,
             (
-                f"Vérification partielle : {len(confirmed_claims)} affirmation(s) confirmée(s), "
-                f"mais {len(unverifiable_claims)} affirmation(s) restent non vérifiables par la documentation."
+                f"Conclusions mixtes ou partielles : le verdict global reste INCONCLUSIVE "
+                f"({len(confirmed_claims)} confirmée(s), {len(refuted_claims)} réfutée(s), "
+                f"{len(unverifiable_claims)} non vérifiable(s))."
             ),
         )
 
@@ -1244,7 +1633,14 @@ def _build_skipped_rag_result(
 
 
 def _claim_requires_live_aws_state(text: str) -> bool:
-    """Indique si l'énoncé porte sur l'état concret d'une ressource AWS réelle."""
+    """Indique si l'énoncé porte sur l'état concret d'une ressource AWS privée d'un compte."""
+    if any(pat.search(text) is not None for pat in _HARD_LIVE_STATE_PATTERNS):
+        return True
+    if any(pat.search(text) is not None for pat in _CONTROL_DEFINITION_CONTEXT_PATTERNS):
+        return False
+    if _AWS_PUBLIC_MANAGED_ARN_PATTERN.search(text) is not None or _AWS_PUBLIC_POLICY_NAMES_PATTERN.search(text) is not None:
+        if not re.search(r"\b(?:notre|mon|nos|mes|our|my)\b", text, flags=re.IGNORECASE):
+            return False
     return any(pat.search(text) is not None for pat in _LIVE_AWS_STATE_PATTERNS)
 
 
