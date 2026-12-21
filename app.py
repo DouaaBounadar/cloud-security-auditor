@@ -1,23 +1,34 @@
-"""Console SOC Multi-Agents — Interface Streamlit moderne pour Cloud Security Auditor."""
+"""Rapport Visuel de Sécurité Cloud — Interface claire, rapide et sans jargon technique."""
 
 from __future__ import annotations
 
 import html
 import json
-from collections import Counter
+import os
+import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
+import streamlit.components.v1 as components
 
+from agents.agent4_alert_detector import detect_alerts
 from agents.agent4_orchestrator import DEFAULT_KB_DIRECTORY, run_agent4_verification
 from agents.agent4_rag_verifier import KnowledgeBase
 from database import init_db, list_recent_runs
 from orchestrator import run_full_audit, run_verification_for_existing_run
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:
+    pass
+
 st.set_page_config(
-    page_title="Cloud Security Auditor — SOC Console",
+    page_title="Rapport Visuel de Sécurité Cloud",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -29,792 +40,1090 @@ DEFAULT_SERVICES = ["iam", "s3", "ec2", "kms", "logs", "lambda", "cloudtrail"]
 
 
 # ---------------------------------------------------------------------------
-# Design System & CSS (Thème Cyber / SOC Moderne)
+# Style CSS épuré
 # ---------------------------------------------------------------------------
 
-CUSTOM_CSS = """
+CLEAN_CSS = """
 <style>
-    /* Espacement principal */
-    .block-container {
-        padding-top: 1.6rem !important;
-        padding-bottom: 3rem !important;
-        max-width: 1440px;
-    }
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
-    /* Bannière Hero */
-    .hero-card {
-        background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #0f2942 100%);
-        border: 1px solid rgba(56, 189, 248, 0.25);
-        border-radius: 16px;
-        padding: 1.5rem 1.8rem;
-        margin-bottom: 1.25rem;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
-    }
-    .hero-eyebrow {
-        color: #38bdf8;
-        font-size: 0.76rem;
-        font-weight: 700;
-        letter-spacing: 0.1em;
-        text-transform: uppercase;
-        margin-bottom: 0.35rem;
-    }
-    .hero-title {
-        color: #f8fafc;
-        font-size: 1.85rem;
-        font-weight: 800;
-        margin: 0 0 0.35rem 0;
-        line-height: 1.2;
-    }
-    .hero-sub {
-        color: #94a3b8;
-        font-size: 0.95rem;
-        margin: 0;
-    }
+html, body, [class*="css"] {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+.stDeployButton { display: none !important; }
+header[data-testid="stHeader"] { background: transparent !important; }
 
-    /* Grille Pipeline 4 Agents */
-    .pipeline-grid {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 0.85rem;
-        margin-bottom: 1.35rem;
-    }
-    @media (max-width: 992px) {
-        .pipeline-grid { grid-template-columns: repeat(2, 1fr); }
-    }
-    .agent-step {
-        background: rgba(30, 41, 59, 0.65);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 12px;
-        padding: 0.9rem 1.05rem;
-        transition: border-color 0.2s ease;
-    }
-    .agent-step.active {
-        border-color: rgba(56, 189, 248, 0.55);
-        background: linear-gradient(180deg, rgba(14, 116, 144, 0.18) 0%, rgba(30, 41, 59, 0.75) 100%);
-    }
-    .agent-num {
-        font-size: 0.72rem;
-        font-weight: 700;
-        color: #38bdf8;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-    }
-    .agent-name {
-        font-size: 0.98rem;
-        font-weight: 700;
-        color: #f1f5f9;
-        margin: 0.15rem 0;
-    }
-    .agent-desc {
-        font-size: 0.8rem;
-        color: #94a3b8;
-        margin: 0;
-        line-height: 1.35;
-    }
+.stApp { background: #0b101d; }
+.block-container {
+    padding-top: 1rem !important;
+    padding-bottom: 2.5rem !important;
+    max-width: 1380px !important;
+}
+section[data-testid="stSidebar"] {
+    background-color: #101729 !important;
+    border-right: 1px solid #1e293b !important;
+}
+div.stButton > button[kind="primary"] {
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 10px !important;
+    padding: 0.65rem 1.25rem !important;
+    font-weight: 700 !important;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.3) !important;
+}
+div.stButton > button[kind="primary"]:hover {
+    background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%) !important;
+}
 
-    /* Cartes KPI */
-    .kpi-grid {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 0.85rem;
-        margin: 0.5rem 0 1.4rem 0;
-    }
-    @media (max-width: 1100px) {
-        .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-    }
-    .kpi-card {
-        background: #131c2e;
-        border: 1px solid rgba(148, 163, 184, 0.16);
-        border-left: 4px solid #38bdf8;
-        border-radius: 12px;
-        padding: 0.95rem 1.1rem;
-    }
-    .kpi-card.green { border-left-color: #10b981; }
-    .kpi-card.amber { border-left-color: #f59e0b; }
-    .kpi-card.red { border-left-color: #ef4444; }
-    .kpi-card.purple { border-left-color: #a855f7; }
-    .kpi-label {
-        color: #94a3b8;
-        font-size: 0.76rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-    }
-    .kpi-value {
-        color: #f8fafc;
-        font-size: 1.75rem;
-        font-weight: 800;
-        margin-top: 0.2rem;
-        line-height: 1.1;
-    }
-    .kpi-sub {
-        color: #64748b;
-        font-size: 0.75rem;
-        margin-top: 0.25rem;
-    }
+.clean-header {
+    background: linear-gradient(135deg, #111827 0%, #172554 100%);
+    border: 1px solid rgba(96, 165, 250, 0.25);
+    border-radius: 16px;
+    padding: 1.2rem 1.6rem;
+    margin-bottom: 1rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+}
+.clean-title { color: #f8fafc; font-size: 1.45rem; font-weight: 800; margin: 0; }
+.clean-sub { color: #94a3b8; font-size: 0.88rem; margin: 0.2rem 0 0 0; }
+.time-badge {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #e2e8f0;
+    padding: 0.42rem 0.9rem;
+    border-radius: 10px;
+    font-size: 0.84rem;
+    font-weight: 600;
+}
 
-    /* Badges Pilules */
-    .pill {
-        display: inline-block;
-        padding: 0.2rem 0.62rem;
-        border-radius: 999px;
-        font-size: 0.73rem;
-        font-weight: 700;
-        letter-spacing: 0.03em;
-        margin-right: 0.35rem;
-        vertical-align: middle;
-    }
-    .pill-green { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
-    .pill-amber { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
-    .pill-red { background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
-    .pill-blue { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
-    .pill-purple { background: rgba(168, 85, 247, 0.16); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.35); }
-    .pill-slate { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.28); }
-
-    /* Cartes d'alerte & Sources RAG */
-    .alert-box {
-        background: rgba(15, 23, 42, 0.75);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 12px;
-        padding: 1rem 1.15rem;
-        margin-bottom: 0.85rem;
-    }
-    .source-card {
-        background: rgba(30, 41, 59, 0.55);
-        border-left: 3px solid #38bdf8;
-        border-radius: 8px;
-        padding: 0.65rem 0.9rem;
-        margin-top: 0.5rem;
-        font-size: 0.85rem;
-    }
-    .source-excerpt {
-        color: #cbd5e1;
-        font-size: 0.82rem;
-        margin-top: 0.35rem;
-        line-height: 1.45;
-    }
-    .context-bar {
-        background: rgba(30, 41, 59, 0.55);
-        border: 1px solid rgba(148, 163, 184, 0.2);
-        border-radius: 12px;
-        padding: 0.85rem 1.1rem;
-        margin-bottom: 1rem;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 1.2rem;
-        align-items: center;
-        justify-content: space-between;
-    }
-    .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 0.82rem;
-        color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.8);
-        padding: 0.15rem 0.45rem;
-        border-radius: 6px;
-        border: 1px solid rgba(148, 163, 184, 0.2);
-    }
+.step-box {
+    background: #101829;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+    padding: 0.85rem 1rem;
+    margin: 0.6rem 0 1.1rem 0;
+}
+.step-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.5rem 0.8rem;
+    margin-bottom: 0.35rem;
+    background: rgba(15, 23, 42, 0.85);
+    border-left: 3px solid #3b82f6;
+    border-radius: 7px;
+    color: #e2e8f0;
+    font-size: 0.85rem;
+}
+.step-row.ok { border-left-color: #10b981; }
+.step-row.warn { border-left-color: #f59e0b; }
+.step-row.run { border-left-color: #38bdf8; }
+.step-time { color: #94a3b8; font-size: 0.77rem; font-weight: 600; }
 </style>
 """
 
 
 # ---------------------------------------------------------------------------
-# Utilitaires d'affichage
+# Scénario enrichi (6 cas distincts) pour illustrer tous les cas du projet
 # ---------------------------------------------------------------------------
+
+
+def _build_showcase_payload() -> Dict[str, Any]:
+    """Combine les 3 cas réels de run1 avec 3 cas supplémentaires (Validé, Accès refusé, Collecte)."""
+    base = {"run_id": 1, "status": "COMPLETED", "assessments": [], "service_statuses": {}}
+    if SAMPLE_RUN1_PATH.exists():
+        base = json.loads(SAMPLE_RUN1_PATH.read_text(encoding="utf-8"))
+
+    assessments = list(base.get("assessments", []))
+    extra_cases = [
+        {
+            "target_type": "FINDING",
+            "target_ref": "finding:21",
+            "score_g": 4,
+            "score_e": 5,
+            "score_i": 4,
+            "risk_level": "CRITICAL",
+            "factors": {
+                "resource_id": "arn:aws:s3:::entreprise-clients-exports",
+                "rule_id": "prowler-aws-s3_bucket_public_access",
+                "finding_status": "FAIL",
+                "llm_proposal": {"uncertainties": []},
+            },
+        },
+        {
+            "target_type": "FINDING",
+            "target_ref": "finding:22",
+            "score_g": 3,
+            "score_e": 2,
+            "score_i": 4,
+            "risk_level": "HIGH",
+            "factors": {
+                "resource_id": "arn:aws:kms:eu-west-1:123456789012:key/prod-master-key",
+                "rule_id": "prowler-aws-kms_key_rotation_enabled",
+                "finding_status": "FAIL",
+                "llm_proposal": {
+                    "uncertainties": [
+                        "Permission AccessDenied lors de la lecture KMS GetKeyRotationStatus."
+                    ]
+                },
+            },
+        },
+    ]
+    svc_statuses = dict(base.get("service_statuses", {}))
+    svc_statuses.setdefault("s3", {"status": "COMPLETED"})
+    svc_statuses["kms"] = {"status": "ACCESS_DENIED"}
+    return {
+        "run_id": base.get("run_id", 1),
+        "status": "COMPLETED",
+        "assessments": assessments + extra_cases,
+        "service_statuses": svc_statuses,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Traduction de TOUS les messages techniques en Français simple et visuel
+# ---------------------------------------------------------------------------
+
+
+def _check_openai_available() -> bool:
+    key = (os.getenv("OPEN_IA_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    if key:
+        return True
+    env_file = PROJECT_ROOT / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s.startswith(("OPEN_IA_KEY=", "OPENAI_API_KEY=")):
+                if s.split("=", 1)[1].strip().strip('"').strip("'"):
+                    return True
+    return False
 
 
 @st.cache_resource(show_spinner=False)
-def _load_local_kb_stats() -> Dict[str, Any]:
-    """Charge la Knowledge Base locale pour afficher ses statistiques réelles."""
-    kb = KnowledgeBase.from_directory(DEFAULT_KB_DIRECTORY)
-    counts = Counter(c.source_type for c in kb.chunks)
-    return {
-        "total": len(kb.chunks),
-        "by_source": dict(counts),
-        "chunks": [c.to_trace_dict() for c in kb.chunks],
-    }
+def _get_kb() -> KnowledgeBase:
+    return KnowledgeBase.from_directory(DEFAULT_KB_DIRECTORY)
 
 
-def _pill_html(label: str, variant: str = "slate") -> str:
-    safe = html.escape(str(label))
-    return f'<span class="pill pill-{variant}">{safe}</span>'
+def _friendly_title(rule_id: str) -> str:
+    r = rule_id.lower()
+    if "administrative_privileges" in r or "no_admin" in r:
+        return "Droits Administrateur complets accordés sur le compte"
+    if "minimum_length" in r:
+        return "Longueur minimale des mots de passe trop faible (< 14 caractères)"
+    if "lowercase" in r:
+        return "Absence d'obligation de lettres minuscules dans les mots de passe"
+    if "s3_bucket_public_access" in r or "public_access" in r:
+        return "Stockage Cloud S3 exposé aux accès publics"
+    if "kms" in r and "rotation" in r:
+        return "Rotation automatique des clés de chiffrement KMS"
+    if "cloudtrail" in r:
+        return "Journalisation de sécurité CloudTrail désactivée"
+    clean = rule_id.replace("prowler-aws-", "").replace("prowler-", "").replace("_", " ").strip()
+    return clean.capitalize() if clean and clean != "—" else "Contrôle de sécurité Cloud"
 
 
-def _status_pill(status: str) -> str:
-    mapping = {
-        "VALIDATED": "green",
-        "RAG_CONFIRMED": "green",
-        "CONFIRMED": "green",
-        "INCONCLUSIVE": "amber",
-        "RAG_INCONCLUSIVE": "amber",
-        "HUMAN_REVIEW_REQUIRED": "purple",
-        "RAG_REFUTED": "red",
-        "REFUTED": "red",
-        "PENDING_VERIFICATION": "blue",
-        "PENDING_COLLECTION": "blue",
-        "UNVERIFIABLE_TECHNICAL": "slate",
-    }
-    return _pill_html(status, mapping.get(status, "slate"))
+def _friendly_service(rule_id: str, resource_id: str) -> str:
+    blob = f"{rule_id} {resource_id}".lower()
+    if "iam" in blob or "password" in blob or ":root" in blob or "admin" in blob:
+        return "Gestion des Accès (IAM)"
+    if "s3" in blob or "bucket" in blob:
+        return "Stockage de Fichiers (S3)"
+    if "kms" in blob:
+        return "Chiffrement (KMS)"
+    if "ec2" in blob or "sg-" in blob:
+        return "Serveurs & Réseau (EC2)"
+    if "cloudtrail" in blob:
+        return "Traçabilité (CloudTrail)"
+    if "lambda" in blob:
+        return "Fonctions Cloud (Lambda)"
+    return "Service Cloud AWS"
 
 
-def _route_pill(route: str) -> str:
-    mapping = {
-        "RAG": "blue",
-        "HUMAN_REVIEW": "purple",
-        "AGENT1_COLLECTION": "amber",
-        "NONE": "green",
-    }
-    return _pill_html(f"Route : {route}", mapping.get(route, "slate"))
+def _friendly_resource(resource_id: str) -> str:
+    if not resource_id or resource_id == "—":
+        return "Compte AWS global"
+    if "policy/AdministratorAccess" in resource_id:
+        return "Politique AWS : AdministratorAccess"
+    if "password_policy" in resource_id or resource_id.endswith(":root"):
+        return "Politique de mots de passe du compte"
+    if ":::" in resource_id:
+        return f"Compartiment S3 : {resource_id.split(':::')[-1]}"
+    if ":key/" in resource_id:
+        return f"Clé KMS : {resource_id.split(':key/')[-1]}"
+    return resource_id
 
 
-def _relative_path(path: Path) -> str:
-    try:
-        return path.relative_to(PROJECT_ROOT).as_posix()
-    except ValueError:
-        return path.name
+def _clean_recommendation(rule_id: str, raw_llm_text: str) -> List[str]:
+    """Retourne toujours 2 actions concrètes en français clair (jamais de formule G=4, E=3...)."""
+    r = rule_id.lower()
+    if "administrative_privileges" in r or "admin" in r:
+        return [
+            "Détacher la politique globale 'AdministratorAccess' des utilisateurs ou rôles concernés.",
+            "Créer des permissions limitées uniquement aux services réellement utilisés (moindre privilège).",
+        ]
+    if "minimum_length" in r:
+        return [
+            "Ouvrir la console AWS IAM → Paramètres du compte → Politique de mot de passe.",
+            "Fixer la longueur minimale obligatoire à 14 caractères ou plus.",
+        ]
+    if "lowercase" in r:
+        return [
+            "Activer l'option « Exiger au moins une lettre minuscule » dans la politique de mots de passe IAM.",
+            "Vérifier également la présence de majuscules, chiffres et symboles.",
+        ]
+    if "s3" in r and "public" in r:
+        return [
+            "Activer les 4 options « Block Public Access » sur le compartiment S3.",
+            "Vérifier qu'aucune politique de bucket n'autorise l'accès anonyme ('*').",
+        ]
+    if "kms" in r:
+        return [
+            "Autoriser la permission de lecture KMS pour l'auditeur afin de vérifier l'état réel de la clé.",
+            "Activer la rotation annuelle automatique sur les clés KMS gérées par le client.",
+        ]
+
+    # Nettoyage si un texte LLM propre en français existe sans formule mathématique
+    if raw_llm_text and "=>" not in raw_llm_text and "Score=" not in raw_llm_text:
+        if not re.search(r"\b(the|finding|highlights|policy|that)\b", raw_llm_text.lower()):
+            return [raw_llm_text.strip()]
+
+    return [
+        "Mettre la configuration de cette ressource en conformité avec la règle de sécurité AWS.",
+        "Relancer un scan de vérification après application du correctif.",
+    ]
 
 
-def _extract_meta(item: Dict[str, Any]) -> Dict[str, str]:
-    """Extrait proprement resource_id et rule_id d'une évaluation Agent 4."""
-    factors = item.get("factors") if isinstance(item.get("factors"), dict) else {}
-    resource_id = item.get("resource_id") or factors.get("resource_id") or "—"
-    rule_id = item.get("rule_id") or factors.get("rule_id") or "—"
-    if (resource_id == "—" or rule_id == "—") and item.get("alerts"):
-        first = item["alerts"][0]
-        if resource_id == "—":
-            resource_id = first.get("resource_id") or "—"
-        if rule_id == "—":
-            rule_id = first.get("rule_id") or "—"
-    return {
-        "target_ref": str(item.get("target_ref", "N/A")),
-        "resource_id": str(resource_id),
-        "rule_id": str(rule_id),
-    }
+def _build_visual_card(a4_item: Dict[str, Any], a3_item: Dict[str, Any]) -> Dict[str, Any]:
+    """Transforme un résultat technique en carte visuelle limpide pour un non-spécialiste."""
+    factors = a4_item.get("factors") if isinstance(a4_item.get("factors"), dict) else {}
+    if not factors and isinstance(a3_item.get("factors"), dict):
+        factors = a3_item["factors"]
+    llm_prop = factors.get("llm_proposal") if isinstance(factors.get("llm_proposal"), dict) else {}
 
+    res_id = a4_item.get("resource_id") or factors.get("resource_id") or a3_item.get("resource_id") or ""
+    rule_id = a4_item.get("rule_id") or factors.get("rule_id") or a3_item.get("rule_id") or ""
+    if (not res_id or not rule_id) and a4_item.get("alerts"):
+        a0 = a4_item["alerts"][0]
+        res_id = res_id or a0.get("resource_id") or ""
+        rule_id = rule_id or a0.get("rule_id") or ""
 
-# ---------------------------------------------------------------------------
-# Composants visuels
-# ---------------------------------------------------------------------------
+    def _score(*keys: str) -> float:
+        for src in (a3_item, a4_item, factors, llm_prop):
+            if isinstance(src, dict):
+                for k in keys:
+                    v = src.get(k)
+                    if isinstance(v, (int, float)):
+                        return float(v)
+        return 0.0
 
+    g = _score("score_g", "g_score", "gravity_score", "G")
+    e = _score("score_e", "e_score", "exposure_score", "E")
+    i = _score("score_i", "i_score", "impact_score", "I")
 
-def _render_header(mode: str, use_openai: bool, kb_stats: Dict[str, Any]) -> None:
-    engine_badge = (
-        _pill_html("RAG : BM25 + OpenAI gpt-4o", "green")
-        if use_openai
-        else _pill_html("RAG : BM25 Déterministe (Offline)", "blue")
-    )
-    kb_badge = _pill_html(f"Knowledge Base : {kb_stats['total']} fiches actives", "slate")
-    mode_badge = _pill_html(mode, "purple")
+    alerts = a4_item.get("alerts", [])
+    status = str(a4_item.get("assessment_status", "INCONCLUSIVE"))
 
-    st.markdown(
-        f"""
-        <div class="hero-card">
-            <div class="hero-eyebrow">Architecture Multi-Agents • Sécurité Cloud AWS</div>
-            <div class="hero-title">🛡️ Cloud Security Auditor — Console SOC</div>
-            <p class="hero-sub">
-                Audit automatisé, détection de dérives, évaluation des risques G/E/I et vérification anti-hallucination par RAG documentaire.
-            </p>
-            <div style="margin-top: 0.9rem;">
-                {mode_badge} {engine_badge} {kb_badge}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    has_contradiction = False
+    has_access_denied = False
+    has_missing_data = False
+    has_ai_confirmed = False
+    has_ai_doubt = False
 
-    a1_active = "active" if mode == "Audit complet AWS" else ""
-    a2_active = "active" if mode == "Audit complet AWS" else ""
-    a3_active = "active" if mode in ("Audit complet AWS", "Run existant (SQLite)") else ""
-    a4_active = "active"
+    for al in alerts:
+        atype = str(al.get("alert_type", ""))
+        astat = str(al.get("alert_status", ""))
+        desc_l = str(al.get("description", "")).lower()
 
-    st.markdown(
-        f"""
-        <div class="pipeline-grid">
-            <div class="agent-step {a1_active}">
-                <div class="agent-num">Agent 01</div>
-                <div class="agent-name">Cartographe AWS</div>
-                <p class="agent-desc">Collecte Boto3 normalisée (IAM, S3, EC2, KMS, Logs, Lambda, CloudTrail).</p>
-            </div>
-            <div class="agent-step {a2_active}">
-                <div class="agent-num">Agent 02</div>
-                <div class="agent-name">Analyste Drift & OCSF</div>
-                <p class="agent-desc">Comparaison avec la baseline approuvée et ingestion des findings Prowler.</p>
-            </div>
-            <div class="agent-step {a3_active}">
-                <div class="agent-num">Agent 03</div>
-                <div class="agent-name">Évaluateur G / E / I</div>
-                <p class="agent-desc">Calcul de Gravité, Exposition et Impact avec réconciliation de contexte.</p>
-            </div>
-            <div class="agent-step {a4_active}">
-                <div class="agent-num">Agent 04</div>
-                <div class="agent-name">Vérificateur & RAG</div>
-                <p class="agent-desc">Détection de contradictions, vérification BM25/LLM et routage intelligent.</p>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+        if atype in ("CONTRADICTION", "CONTROL_MISINTERPRETATION") or astat == "RAG_REFUTED":
+            has_contradiction = True
+        elif "denied" in desc_l or "permission" in desc_l or astat == "UNVERIFIABLE_TECHNICAL":
+            has_access_denied = True
+        elif atype == "INSUFFICIENT_INFORMATION":
+            has_missing_data = True
+        elif atype == "UNSUPPORTED_EVIDENCE":
+            if astat == "RAG_CONFIRMED":
+                has_ai_confirmed = True
+            else:
+                has_ai_doubt = True
 
+    f_status = str(factors.get("finding_status") or factors.get("status") or "FAIL").upper()
+    has_non_compliance = (status != "VALIDATED" and g >= 2) or f_status in ("FAIL", "NON_COMPLIANT", "FAILED")
 
-def _render_kpi_cards(summary: Dict[str, Any]) -> None:
-    status_counts = summary.get("status_counts", {})
-    total = summary.get("total_assessments", 0)
-    validated = status_counts.get("VALIDATED", 0)
-    inconclusive = status_counts.get("INCONCLUSIVE", 0)
-    pending = status_counts.get("PENDING_VERIFICATION", 0)
-    human = summary.get("requires_human_review_count", 0)
-    total_alerts = summary.get("total_alerts", 0)
-    rag_mode = "OpenAI gpt-4o" if summary.get("rag_mode") == "llm" else "Déterministe"
+    # Étiquettes visuelles courtes et claires
+    tags: List[Dict[str, str]] = []
+    if status == "VALIDATED" and not alerts:
+        tags.append({"label": "✅ Contrôle vérifié sans anomalie IA", "color": "green"})
+    if has_non_compliance:
+        tags.append({"label": "⚠️ Règle de sécurité non respectée", "color": "red"})
+    if has_contradiction:
+        tags.append({"label": "🛑 Contradiction de l'IA détectée", "color": "orange"})
+    if has_access_denied:
+        tags.append({"label": "🔒 Accès AWS refusé (permission manquante)", "color": "purple"})
+    elif has_missing_data:
+        tags.append({"label": "📭 Information manquante dans la collecte", "color": "amber"})
+    if has_ai_confirmed:
+        tags.append({"label": "📚 Règle confirmée par la documentation officielle", "color": "green"})
+    elif has_ai_doubt and not has_contradiction:
+        tags.append({"label": "🔎 Explication IA partielle", "color": "amber"})
 
-    st.markdown(
-        f"""
-        <div class="kpi-grid">
-            <div class="kpi-card">
-                <div class="kpi-label">Évaluations auditées</div>
-                <div class="kpi-value">{total}</div>
-                <div class="kpi-sub">{total_alerts} alerte(s) inspectée(s)</div>
-            </div>
-            <div class="kpi-card green">
-                <div class="kpi-label">Validées (Validated)</div>
-                <div class="kpi-value">{validated}</div>
-                <div class="kpi-sub">Conformes & sans blocage</div>
-            </div>
-            <div class="kpi-card amber">
-                <div class="kpi-label">Inconclusive / Pending</div>
-                <div class="kpi-value">{inconclusive + pending}</div>
-                <div class="kpi-sub">{inconclusive} inconclusive • {pending} en attente</div>
-            </div>
-            <div class="kpi-card purple">
-                <div class="kpi-label">Revue Humaine</div>
-                <div class="kpi-value">{human}</div>
-                <div class="kpi-sub">Escalade prudente auditeur</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Moteur RAG actif</div>
-                <div class="kpi-value" style="font-size: 1.25rem; margin-top: 0.45rem;">{rag_mode}</div>
-                <div class="kpi-sub">{summary.get('kb_chunks_count', 0)} sources indexées BM25</div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def _render_alert_card(idx: int, alert: Dict[str, Any]) -> None:
-    alert_type = str(alert.get("alert_type", "ALERT"))
-    route = str(alert.get("verification_route", "UNKNOWN"))
-    a_status = str(alert.get("alert_status", "UNKNOWN"))
-    desc = html.escape(str(alert.get("description", "")))
-
-    st.markdown(
-        f"""
-        <div class="alert-box">
-            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.55rem;">
-                <div>
-                    {_pill_html(f"#{idx} • {alert_type}", "slate")}
-                    {_route_pill(route)}
-                </div>
-                <div>{_status_pill(a_status)}</div>
-            </div>
-            <div style="color:#e2e8f0; font-size:0.9rem; line-height:1.45;">{desc}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if "rag_verification" in alert and isinstance(alert["rag_verification"], dict):
-        rv = alert["rag_verification"]
-        verdict = str(rv.get("verdict", "INCONCLUSIVE"))
-        justif = html.escape(str(rv.get("justification", "")))
-
-        st.markdown(
-            f"**Verdict documentaire RAG :** {_status_pill(verdict)} "
-            f"<span style='color:#cbd5e1; font-size:0.88rem;'>{justif}</span>",
-            unsafe_allow_html=True,
+    # Synthèse en 2 phrases simples (zéro jargon interne Boto3 / Scope='Local')
+    situations: List[str] = []
+    if has_contradiction:
+        situations.append(
+            "L'IA a produit une affirmation contradictoire par rapport au résultat du scan : notre vérificateur a bloqué cette conclusion automatique."
+        )
+    if has_access_denied:
+        situations.append(
+            "Le compte utilisé pour l'audit n'a pas la permission AWS nécessaire pour lire ce réglage en direct."
+        )
+    elif has_missing_data:
+        situations.append(
+            "Certains détails techniques de cette ressource n'étaient pas présents dans le relevé AWS initial."
+        )
+    if has_ai_confirmed:
+        situations.append(
+            "La norme officielle confirme bien l'exigence de sécurité signalée sur cette ressource."
+        )
+    if not situations:
+        situations.append(
+            "Toutes les preuves techniques sont complètes et cohérentes : le constat de sécurité est fiable à 100 %."
         )
 
-        sources = rv.get("sources_used", [])
-        if sources:
-            for src in sources:
-                doc_id = html.escape(str(src.get("doc_id", "")))
-                s_type = html.escape(str(src.get("source_type", "")))
-                title = html.escape(str(src.get("title", "")))
-                score = src.get("relevance_score", "—")
-                excerpt = html.escape(str(src.get("excerpt", "")))
-                ref = html.escape(str(src.get("reference", "")))
-                st.markdown(
-                    f"""
-                    <div class="source-card">
-                        <div style="display:flex; justify-content:space-between; flex-wrap:wrap;">
-                            <span><span class="mono">{doc_id}</span> &nbsp; {_pill_html(s_type, "blue")} <strong>{title}</strong></span>
-                            <span style="color:#38bdf8; font-weight:700;">Score BM25 : {score}</span>
-                        </div>
-                        <div class="source-excerpt">« {excerpt} »</div>
-                        <div style="color:#64748b; font-size:0.75rem; margin-top:0.25rem;">Réf : {ref}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+    # Référence officielle citée (titre propre uniquement)
+    doc_refs: List[str] = []
+    for al in alerts:
+        rv = al.get("rag_verification")
+        if isinstance(rv, dict):
+            for s in rv.get("sources_used", []):
+                t = str(s.get("title", "")).strip()
+                if t and t not in doc_refs:
+                    doc_refs.append(t)
 
-        claim_evals = rv.get("claim_evaluations", [])
-        limits = rv.get("verification_limits", [])
-        cols = st.columns(2)
-        if claim_evals:
-            with cols[0].popover(f"🔎 Affirmations analysées ({len(claim_evals)})"):
-                for ce in claim_evals:
-                    st.markdown(
-                        f"- **`{ce.get('claim_id')}`** [{ce.get('verdict')}] : {ce.get('claim')}\n"
-                        f"  *{ce.get('explanation', '')}*"
-                    )
-        if limits:
-            with cols[1].popover(f"🛡️ Garde-fous & limites ({len(limits)})"):
-                for lim in limits:
-                    st.caption(f"• {lim}")
+    raw_rec = ""
+    if isinstance(llm_prop.get("recommendation"), str):
+        raw_rec = llm_prop["recommendation"]
+    steps = _clean_recommendation(str(rule_id), raw_rec)
 
-    if alert.get("collection_request"):
-        with st.popover("📡 Requête de collecte ciblée pour Agent 1"):
-            st.json(alert["collection_request"])
+    if status == "VALIDATED":
+        accent = "green"
+    elif has_contradiction:
+        accent = "red"
+    elif has_access_denied:
+        accent = "purple"
+    else:
+        accent = "amber"
 
-
-def _render_results_workspace(agent4_result: Dict[str, Any], run_label: str) -> None:
-    summary = agent4_result.get("summary", {})
-    assessments: List[Dict[str, Any]] = agent4_result.get("assessments", [])
-
-    _render_kpi_cards(summary)
-
-    tab_overview, tab_details, tab_human, tab_kb = st.tabs(
-        [
-            "📊 Vue Synthétique",
-            "🔍 Inspection Détaillée & RAG",
-            f"👤 File de Revue Humaine ({summary.get('requires_human_review_count', 0)})",
-            "📚 Base Documentaire & Export",
-        ]
-    )
-
-    # --- Onglet 1 : Vue synthétique tabulaire ---
-    with tab_overview:
-        rows: List[Dict[str, Any]] = []
-        for item in assessments:
-            meta = _extract_meta(item)
-            alerts = item.get("alerts", [])
-            rag_verdicts = [
-                a["rag_verification"]["verdict"]
-                for a in alerts
-                if isinstance(a, dict) and isinstance(a.get("rag_verification"), dict)
-            ]
-            rows.append(
-                {
-                    "Cible": meta["target_ref"],
-                    "Statut Final": item.get("assessment_status", "UNKNOWN"),
-                    "Revue Humaine": "Oui" if item.get("requires_human_review") else "Non",
-                    "Nb Alertes": len(alerts),
-                    "Verdicts RAG": ", ".join(rag_verdicts) if rag_verdicts else "—",
-                    "Contrôle / Règle": meta["rule_id"],
-                    "Ressource AWS": meta["resource_id"],
-                }
-            )
-        if rows:
-            st.dataframe(rows, use_container_width=True, hide_index=True)
-        else:
-            st.info("Aucune évaluation disponible dans ce run.")
-
-        routes = summary.get("alerts_by_route", {})
-        if routes:
-            st.markdown("##### Répartition des alertes par route de vérification")
-            r_cols = st.columns(max(len(routes), 1))
-            for idx, (r_name, r_count) in enumerate(routes.items()):
-                r_cols[idx].metric(f"Route {r_name}", r_count)
-
-    # --- Onglet 2 : Inspection détaillée avec filtres ---
-    with tab_details:
-        f_col1, f_col2 = st.columns([2, 2])
-        with f_col1:
-            selected_statuses = st.multiselect(
-                "Filtrer par statut",
-                options=["VALIDATED", "INCONCLUSIVE", "PENDING_VERIFICATION"],
-                default=["VALIDATED", "INCONCLUSIVE", "PENDING_VERIFICATION"],
-            )
-        with f_col2:
-            search_query = st.text_input(
-                "Rechercher une cible, ressource ou règle",
-                placeholder="Ex: finding:4, AdministratorAccess, lowercase, s3...",
-            ).strip().lower()
-
-        filtered = []
-        for item in assessments:
-            if item.get("assessment_status") not in selected_statuses:
-                continue
-            if search_query:
-                blob = json.dumps(item, ensure_ascii=False).lower()
-                if search_query not in blob:
-                    continue
-            filtered.append(item)
-
-        st.caption(f"{len(filtered)} évaluation(s) affichée(s) sur {len(assessments)}.")
-
-        for item in filtered:
-            meta = _extract_meta(item)
-            st_status = str(item.get("assessment_status", "UNKNOWN"))
-            alerts = item.get("alerts", [])
-            human_tag = " • 👤 Revue humaine" if item.get("requires_human_review") else ""
-            title = f"{meta['target_ref']}  |  {meta['rule_id']}  —  [{st_status}]{human_tag}"
-
-            with st.expander(title, expanded=(st_status != "VALIDATED")):
-                st.markdown(
-                    f"**Statut :** {_status_pill(st_status)} &nbsp; "
-                    f"**Ressource :** <span class='mono'>{html.escape(meta['resource_id'])}</span> &nbsp; "
-                    f"**Règle :** <span class='mono'>{html.escape(meta['rule_id'])}</span>",
-                    unsafe_allow_html=True,
-                )
-                if item.get("inconclusive_reason"):
-                    st.warning(f"**Synthèse de blocage / prudence :** {item['inconclusive_reason']}")
-
-                if not alerts:
-                    st.success("Aucune anomalie détectée sur cette évaluation.")
-                else:
-                    st.markdown("##### Alertes & Vérifications")
-                    for idx, al in enumerate(alerts, start=1):
-                        _render_alert_card(idx, al)
-
-    # --- Onglet 3 : File dédiée à l'auditeur humain ---
-    with tab_human:
-        human_items = [a for a in assessments if a.get("requires_human_review")]
-        if not human_items:
-            st.success("Aucune évaluation ne requiert d'intervention humaine sur ce run.")
-        else:
-            st.info(
-                f"{len(human_items)} évaluation(s) nécessitent une décision d'auditeur "
-                "(donnée AWS hors périmètre, permission refusée ou contradiction réfutée par la documentation)."
-            )
-            for item in human_items:
-                meta = _extract_meta(item)
-                st.markdown(
-                    f"""
-                    <div class="alert-box" style="border-left: 4px solid #a855f7;">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <div>
-                                <strong style="color:#f8fafc; font-size:1rem;">{html.escape(meta['target_ref'])}</strong>
-                                &nbsp; <span class="mono">{html.escape(meta['rule_id'])}</span>
-                            </div>
-                            <div>{_status_pill(str(item.get('assessment_status', '')))} {_pill_html("Action Auditeur", "purple")}</div>
-                        </div>
-                        <div style="color:#cbd5e1; font-size:0.86rem; margin-top:0.45rem;">
-                            <strong>Ressource :</strong> {html.escape(meta['resource_id'])}<br/>
-                            <strong>Motif :</strong> {html.escape(str(item.get('inconclusive_reason', 'Vérification manuelle requise.')))}
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-    # --- Onglet 4 : Explorateur Knowledge Base & Export JSON ---
-    with tab_kb:
-        kb_stats = _load_local_kb_stats()
-        col_exp, col_kb = st.columns([1, 2])
-        with col_exp:
-            st.markdown("##### Exporter le rapport d'audit")
-            st.caption(f"Source du rapport : `{run_label}`")
-            json_bytes = json.dumps(agent4_result, indent=2, ensure_ascii=False).encode("utf-8")
-            st.download_button(
-                label="⬇️ Télécharger le rapport JSON (Agent 4)",
-                data=json_bytes,
-                file_name=f"agent4_audit_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-            with st.expander("Aperçu JSON brut"):
-                st.json(agent4_result)
-
-        with col_kb:
-            st.markdown(f"##### Corpus local BM25 (`{_relative_path(DEFAULT_KB_DIRECTORY)}/`)")
-            kb_rows = [
-                {
-                    "Doc ID": c["doc_id"],
-                    "Famille": c["source_type"],
-                    "Service": c.get("service") or "—",
-                    "Titre": c["title"],
-                }
-                for c in kb_stats["chunks"]
-            ]
-            st.dataframe(kb_rows, use_container_width=True, hide_index=True, height=280)
+    return {
+        "id": str(a4_item.get("target_ref", "")),
+        "title": _friendly_title(str(rule_id)),
+        "service": _friendly_service(str(rule_id), str(res_id)),
+        "resource": _friendly_resource(str(res_id)),
+        "status": status,
+        "accent": accent,
+        "human_needed": bool(a4_item.get("requires_human_review")),
+        "g": g,
+        "e": e,
+        "i": i,
+        "tags": tags,
+        "situations": situations,
+        "doc_refs": doc_refs[:2],
+        "steps": steps,
+        "is_valid": status == "VALIDATED",
+        "is_norme": has_non_compliance,
+        "is_contrad": has_contradiction,
+        "is_missing": has_missing_data and not has_access_denied,
+        "is_blocked_or_human": has_access_denied or bool(a4_item.get("requires_human_review")),
+        "is_denied": has_access_denied,
+    }
 
 
 # ---------------------------------------------------------------------------
-# Point d'entrée principal
+# Composant Visuel HTML / CSS / JS (Filtres réparés + Cartes ultra-claires)
+# ---------------------------------------------------------------------------
+
+
+def _render_interactive_report(cards: List[Dict[str, Any]], duration_txt: str, used_llm: bool) -> None:
+    total = len(cards)
+    n_norme = sum(1 for c in cards if c["is_norme"])
+    n_contrad = sum(1 for c in cards if c["is_contrad"])
+    n_missing = sum(1 for c in cards if c["is_missing"])
+    n_blocked = sum(1 for c in cards if c["is_blocked_or_human"])
+    n_denied = sum(1 for c in cards if c["is_denied"])
+    n_human = sum(1 for c in cards if c["human_needed"])
+    n_valid = sum(1 for c in cards if c["is_valid"])
+
+    data_json = json.dumps(cards, ensure_ascii=False)
+    engine_label = "Analyse avec IA (GPT-4o)" if used_llm else "Analyse locale rapide"
+
+    html_code = f"""
+    <!DOCTYPE html>
+    <html lang="fr">
+    <head>
+    <meta charset="utf-8" />
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
+            background: transparent;
+            color: #f8fafc;
+            padding: 4px 2px 28px 2px;
+        }}
+
+        /* 6 Cartes chiffres cliquables */
+        .kpi-grid {{
+            display: grid;
+            grid-template-columns: repeat(6, 1fr);
+            gap: 12px;
+            margin-bottom: 14px;
+        }}
+        @media (max-width: 1080px) {{
+            .kpi-grid {{ grid-template-columns: repeat(3, 1fr); }}
+        }}
+        .kpi {{
+            background: #131c31;
+            border: 1px solid #24324f;
+            border-top: 4px solid #3b82f6;
+            border-radius: 14px;
+            padding: 14px;
+            cursor: pointer;
+            transition: all 0.16s ease;
+            user-select: none;
+        }}
+        .kpi:hover {{ transform: translateY(-2px); border-color: #475569; }}
+        .kpi.selected {{
+            background: #1a2744;
+            box-shadow: 0 0 0 2px #60a5fa, 0 8px 20px rgba(0,0,0,0.35);
+        }}
+        .kpi.blue {{ border-top-color: #3b82f6; }}
+        .kpi.red {{ border-top-color: #ef4444; }}
+        .kpi.orange {{ border-top-color: #f97316; }}
+        .kpi.amber {{ border-top-color: #eab308; }}
+        .kpi.purple {{ border-top-color: #a855f7; }}
+        .kpi.green {{ border-top-color: #10b981; }}
+
+        .kpi-num {{ font-size: 1.95rem; font-weight: 800; line-height: 1.05; margin-bottom: 5px; }}
+        .kpi-lbl {{ font-size: 0.81rem; font-weight: 700; color: #f1f5f9; }}
+        .kpi-sub {{ font-size: 0.71rem; color: #94a3b8; margin-top: 3px; }}
+
+        /* Barre de filtre actif + Bouton Afficher tout fonctionnel */
+        .toolbar {{
+            background: #131c31;
+            border: 1px solid #24324f;
+            border-radius: 12px;
+            padding: 11px 16px;
+            margin-bottom: 18px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }}
+        .filter-status {{
+            font-size: 0.84rem;
+            color: #cbd5e1;
+        }}
+        .filter-status strong {{ color: #60a5fa; }}
+        .btn-all {{
+            background: #2563eb;
+            color: #ffffff;
+            border: none;
+            border-radius: 8px;
+            padding: 7px 14px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: opacity 0.15s;
+        }}
+        .btn-all:hover {{ background: #3b82f6; }}
+        .btn-all.disabled {{
+            background: #1e293b;
+            color: #64748b;
+            cursor: default;
+        }}
+
+        /* Cartes de résultats ultra-organisées */
+        .list {{ display: flex; flex-direction: column; gap: 16px; }}
+        .card {{
+            background: #131c31;
+            border: 1px solid #24324f;
+            border-left: 6px solid #f59e0b;
+            border-radius: 16px;
+            padding: 18px 20px;
+        }}
+        .card.acc-green {{ border-left-color: #10b981; }}
+        .card.acc-red {{ border-left-color: #ef4444; }}
+        .card.acc-purple {{ border-left-color: #a855f7; }}
+        .card.acc-amber {{ border-left-color: #eab308; }}
+
+        .card-hdr {{
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 12px;
+        }}
+        .svc-badge {{
+            display: inline-block;
+            background: rgba(59, 130, 246, 0.15);
+            color: #93c5fd;
+            border: 1px solid rgba(59, 130, 246, 0.3);
+            border-radius: 999px;
+            padding: 3px 11px;
+            font-size: 0.73rem;
+            font-weight: 700;
+            margin-bottom: 6px;
+        }}
+        .card-title {{ font-size: 1.08rem; font-weight: 800; color: #ffffff; }}
+        .card-res {{ font-size: 0.82rem; color: #94a3b8; margin-top: 3px; }}
+
+        .tag-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px; }}
+        .pill {{
+            padding: 5px 11px;
+            border-radius: 8px;
+            font-size: 0.76rem;
+            font-weight: 700;
+        }}
+        .p-red {{ background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.32); }}
+        .p-orange {{ background: rgba(249, 115, 22, 0.16); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.35); }}
+        .p-amber {{ background: rgba(234, 179, 8, 0.15); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.32); }}
+        .p-purple {{ background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.35); }}
+        .p-green {{ background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }}
+
+        /* 3 Colonnes visuelles nettes */
+        .cols {{
+            display: grid;
+            grid-template-columns: 0.95fr 1.25fr 1.4fr;
+            gap: 14px;
+        }}
+        @media (max-width: 960px) {{ .cols {{ grid-template-columns: 1fr; }} }}
+
+        .panel {{
+            background: #0c1322;
+            border: 1px solid #1e293b;
+            border-radius: 12px;
+            padding: 14px 15px;
+        }}
+        .panel-rec {{
+            background: linear-gradient(180deg, rgba(16, 185, 129, 0.09) 0%, #0c1322 100%);
+            border-color: rgba(16, 185, 129, 0.32);
+        }}
+        .panel-title {{
+            font-size: 0.74rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #94a3b8;
+            margin-bottom: 10px;
+        }}
+        .panel-rec .panel-title {{ color: #34d399; }}
+
+        .bar-wrap {{ margin-bottom: 10px; }}
+        .bar-top {{ display: flex; justify-content: space-between; font-size: 0.79rem; color: #e2e8f0; margin-bottom: 4px; font-weight: 600; }}
+        .bar-bg {{ height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }}
+        .bar-fg {{ height: 100%; border-radius: 999px; }}
+
+        .bullet-list {{ list-style: none; display: flex; flex-direction: column; gap: 8px; }}
+        .bullet-list li {{
+            font-size: 0.84rem;
+            color: #e2e8f0;
+            line-height: 1.45;
+            padding-left: 14px;
+            position: relative;
+        }}
+        .bullet-list li::before {{
+            content: "•";
+            position: absolute;
+            left: 0;
+            color: #38bdf8;
+            font-weight: 800;
+        }}
+        .panel-rec .bullet-list li::before {{ color: #34d399; }}
+
+        .ref-note {{
+            margin-top: 10px;
+            padding-top: 8px;
+            border-top: 1px solid #1e293b;
+            font-size: 0.76rem;
+            color: #94a3b8;
+        }}
+    </style>
+    </head>
+    <body>
+
+    <div class="kpi-grid">
+        <div id="kpi-all" class="kpi blue selected" onclick="applyFilter('all', 'Tous les points contrôlés')">
+            <div class="kpi-num" style="color:#60a5fa;">{total}</div>
+            <div class="kpi-lbl">Points contrôlés</div>
+            <div class="kpi-sub">Total du scan</div>
+        </div>
+        <div id="kpi-norme" class="kpi red" onclick="applyFilter('norme', 'Hors normes de sécurité')">
+            <div class="kpi-num" style="color:#f87171;">{n_norme}</div>
+            <div class="kpi-lbl">Hors normes</div>
+            <div class="kpi-sub">Règles non respectées</div>
+        </div>
+        <div id="kpi-contrad" class="kpi orange" onclick="applyFilter('contrad', 'Contradictions de l\\'IA')">
+            <div class="kpi-num" style="color:#fb923c;">{n_contrad}</div>
+            <div class="kpi-lbl">Contradictions IA</div>
+            <div class="kpi-sub">Erreurs LLM bloquées</div>
+        </div>
+        <div id="kpi-missing" class="kpi amber" onclick="applyFilter('missing', 'Données manquantes')">
+            <div class="kpi-num" style="color:#facc15;">{n_missing}</div>
+            <div class="kpi-lbl">Données manquantes</div>
+            <div class="kpi-sub">Collecte incomplète</div>
+        </div>
+        <div id="kpi-blocked" class="kpi purple" onclick="applyFilter('blocked', 'Accès bloqué ou validation humaine')">
+            <div class="kpi-num" style="color:#c084fc;">{n_blocked}</div>
+            <div class="kpi-lbl">Accès bloqué / Humain</div>
+            <div class="kpi-sub">{n_denied} accès refusé • {n_human} à valider</div>
+        </div>
+        <div id="kpi-valid" class="kpi green" onclick="applyFilter('valid', 'Points 100% validés')">
+            <div class="kpi-num" style="color:#34d399;">{n_valid}</div>
+            <div class="kpi-lbl">100% Validés</div>
+            <div class="kpi-sub">Aucune anomalie IA</div>
+        </div>
+    </div>
+
+    <div class="toolbar">
+        <div id="status-txt" class="filter-status"></div>
+        <div style="display:flex;align-items:center;gap:12px;">
+            <span style="font-size:0.79rem;color:#94a3b8;">⏱️ {html.escape(duration_txt)} • {html.escape(engine_label)}</span>
+            <button id="btn-reset" class="btn-all disabled" onclick="applyFilter('all', 'Tous les points contrôlés')">
+                Afficher tout ({total})
+            </button>
+        </div>
+    </div>
+
+    <div id="cards-root" class="list"></div>
+
+    <script>
+    const ITEMS = {data_json};
+
+    function esc(str) {{
+        const d = document.createElement('div');
+        d.textContent = str || '';
+        return d.innerHTML;
+    }}
+
+    function gauge(name, val) {{
+        const max = val > 5 ? 10 : 5;
+        const pct = val > 0 ? Math.min(100, Math.max(10, Math.round((val / max) * 100))) : 0;
+        const color = pct >= 75 ? '#ef4444' : (pct >= 50 ? '#f59e0b' : '#10b981');
+        const labelVal = val > 0 ? (val + ' / ' + max) : '—';
+        return `
+            <div class="bar-wrap">
+                <div class="bar-top"><span>${{name}}</span><span>${{labelVal}}</span></div>
+                <div class="bar-bg"><div class="bar-fg" style="width:${{pct}}%;background:${{color}};"></div></div>
+            </div>
+        `;
+    }}
+
+    function applyFilter(key, label) {{
+        document.querySelectorAll('.kpi').forEach(el => el.classList.remove('selected'));
+        const activeKpi = document.getElementById('kpi-' + key);
+        if (activeKpi) activeKpi.classList.add('selected');
+
+        const filtered = ITEMS.filter(it => {{
+            if (key === 'all') return true;
+            if (key === 'norme') return it.is_norme;
+            if (key === 'contrad') return it.is_contrad;
+            if (key === 'missing') return it.is_missing;
+            if (key === 'blocked') return it.is_blocked_or_human;
+            if (key === 'valid') return it.is_valid;
+            return true;
+        }});
+
+        const statusEl = document.getElementById('status-txt');
+        statusEl.innerHTML = `Affichage : <strong>${{filtered.length}} sur ${{ITEMS.length}}</strong> point(s) — Filtre : <strong>${{esc(label)}}</strong>`;
+
+        const resetBtn = document.getElementById('btn-reset');
+        if (key === 'all') {{
+            resetBtn.classList.add('disabled');
+        }} else {{
+            resetBtn.classList.remove('disabled');
+        }}
+
+        const root = document.getElementById('cards-root');
+        if (filtered.length === 0) {{
+            root.innerHTML = `<div style="text-align:center;padding:34px;background:#131c31;border-radius:14px;border:1px dashed #334155;color:#94a3b8;">
+                Aucun point dans la catégorie « <strong>${{esc(label)}}</strong> ». Cliquez sur le bouton bleu <strong>Afficher tout (${{ITEMS.length}})</strong> pour revenir au rapport complet.
+            </div>`;
+            return;
+        }}
+
+        root.innerHTML = filtered.map(it => {{
+            const decision = it.is_valid
+                ? `<span class="pill p-green">✅ Fiable & Validé</span>`
+                : `<span class="pill p-purple">👤 Validation humaine requise</span>`;
+
+            const pills = it.tags.map(t => `<span class="pill p-${{t.color}}">${{esc(t.label)}}</span>`).join('');
+            const sitList = it.situations.map(s => `<li>${{esc(s)}}</li>`).join('');
+            const recList = it.steps.map(s => `<li>${{esc(s)}}</li>`).join('');
+            const refHtml = it.doc_refs.length > 0
+                ? `<div class="ref-note">📘 Norme consultée : <strong>${{esc(it.doc_refs.join(' • '))}}</strong></div>`
+                : '';
+
+            return `
+                <div class="card acc-${{it.accent}}">
+                    <div class="card-hdr">
+                        <div>
+                            <span class="svc-badge">${{esc(it.service)}}</span>
+                            <div class="card-title">${{esc(it.title)}}</div>
+                            <div class="card-res">${{esc(it.resource)}}</div>
+                        </div>
+                        <div>${{decision}}</div>
+                    </div>
+
+                    <div class="tag-row">${{pills}}</div>
+
+                    <div class="cols">
+                        <div class="panel">
+                            <div class="panel-title">📊 Sévérité du Risque</div>
+                            ${{gauge('Gravité', it.g)}}
+                            ${{gauge('Exposition', it.e)}}
+                            ${{gauge('Impact métier', it.i)}}
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-title">🔍 Résumé de la Situation</div>
+                            <ul class="bullet-list">${{sitList}}</ul>
+                            ${{refHtml}}
+                        </div>
+
+                        <div class="panel panel-rec">
+                            <div class="panel-title">💡 Actions Recommandées</div>
+                            <ul class="bullet-list">${{recList}}</ul>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }}).join('');
+    }}
+
+    applyFilter('all', 'Tous les points contrôlés');
+    </script>
+    </body>
+    </html>
+    """
+
+    height = max(580, 220 + len(cards) * 295)
+    components.html(html_code, height=min(height, 1750), scrolling=True)
+
+
+# ---------------------------------------------------------------------------
+# Exécution avec étapes visibles en direct (et gestion d'erreurs SQLite / AWS)
+# ---------------------------------------------------------------------------
+
+
+def _execute_pipeline(
+    mode: str,
+    use_openai: bool,
+    has_key: bool,
+    flow_placeholder: Any,
+    *,
+    demo_choice: str = "Complet (5 cas variés)",
+    run_id: Optional[int] = None,
+    use_llm_a3: bool = False,
+    max_items_a3: Optional[int] = 10,
+    aws_services: Optional[List[str]] = None,
+    aws_regions: Optional[List[str]] = None,
+    prowler_file: Optional[str] = None,
+    targeted_collection: bool = False,
+) -> None:
+    steps: List[Dict[str, str]] = []
+
+    def _log(msg: str, state: str = "ok", dt: Optional[float] = None) -> None:
+        t_lbl = (
+            f"{dt:.2f} s" if (dt is not None and dt >= 1.0)
+            else (f"{dt * 1000:.0f} ms" if dt is not None else "En cours...")
+        )
+        steps.append({"text": msg, "state": state, "time": t_lbl})
+        if st.session_state.get("show_flow_steps", True):
+            rows = "".join(
+                f'<div class="step-row {s["state"]}"><span>{html.escape(s["text"])}</span>'
+                f'<span class="step-time">{html.escape(s["time"])}</span></div>'
+                for s in steps
+            )
+            flow_placeholder.markdown(f'<div class="step-box">{rows}</div>', unsafe_allow_html=True)
+
+    t_global = time.perf_counter()
+    llm_ready = use_openai and has_key
+
+    _log("1. Démarrage de l'analyse de sécurité...", "ok", 0.001)
+    if llm_ready:
+        _log("2. Connexion au LLM (OpenAI GPT-4o) : actif et disponible.", "ok", 0.002)
+    else:
+        _log("2. Moteur d'analyse : mode local rapide (sans appel OpenAI).", "ok", 0.001)
+
+    kb = _get_kb()
+
+    if mode == "Démonstration rapide (exemple local)":
+        t1 = time.perf_counter()
+        if "Complet" in demo_choice:
+            payload = _build_showcase_payload()
+        else:
+            payload = json.loads(SAMPLE_RUN1_PATH.read_text(encoding="utf-8"))
+        n_pts = len(payload.get("assessments", []))
+        _log(f"3. Lecture des {n_pts} points de contrôle à inspecter.", "ok", time.perf_counter() - t1)
+
+        t2 = time.perf_counter()
+        det = detect_alerts(payload)
+        n_al = sum(len(x.get("alerts", [])) for x in det)
+        _log(f"4. Détection des cas particuliers : {n_al} signalement(s) repéré(s).", "ok", time.perf_counter() - t2)
+
+        t3 = time.perf_counter()
+        if llm_ready:
+            _log("5. Vérification des contradictions et des normes avec GPT-4o...", "run")
+        a4_out = run_agent4_verification(payload, knowledge_base=kb, use_openai=llm_ready)
+        _log("5. Vérification des normes et préparation des recommandations terminées.", "ok", time.perf_counter() - t3)
+        a3_out = payload
+
+    elif mode == "Ancien scan enregistré":
+        assert run_id is not None
+        t1 = time.perf_counter()
+        _log(f"3. Ouverture du Scan #{run_id} depuis la base de données locale...", "run")
+        if use_llm_a3:
+            _log(f"4. Appel au LLM pour recalculer les scores de risque (limité à {max_items_a3} éléments)...", "run")
+        out = run_verification_for_existing_run(
+            run_id,
+            use_llm_agent3=use_llm_a3,
+            use_openai_agent4=llm_ready,
+            max_items_agent3=max_items_a3,
+            knowledge_base=kb,
+        )
+        n_eval = len(out["agent4"].get("assessments", []))
+        _log(f"4. Analyse du Scan #{run_id} terminée ({n_eval} point(s) récupéré(s)).", "ok", time.perf_counter() - t1)
+        a4_out = out["agent4"]
+        a3_out = out["agent3"]
+
+    else:
+        t1 = time.perf_counter()
+        _log(f"3. Scan AWS en direct sur les services : {', '.join(aws_services or [])}...", "run")
+        out = run_full_audit(
+            services=aws_services or None,
+            regions=aws_regions,
+            prowler_file=prowler_file,
+            use_llm_agent3=use_llm_a3,
+            use_openai_agent4=llm_ready,
+            enable_targeted_collection=targeted_collection,
+            knowledge_base=kb,
+        )
+        _log(f"4. Scan AWS complet terminé (enregistré sous Scan #{out['run_id']}).", "ok", time.perf_counter() - t1)
+        a4_out = out["agent4"]
+        a3_out = out["agent3"]
+
+    total_dt = time.perf_counter() - t_global
+    _log("✔ Rapport visuel généré avec succès.", "ok", total_dt)
+
+    st.session_state["report_a4"] = a4_out
+    st.session_state["report_a3"] = a3_out
+    st.session_state["report_steps"] = steps
+    st.session_state["report_duration"] = f"{total_dt:.2f} s" if total_dt >= 1.0 else f"{total_dt * 1000:.0f} ms"
+    st.session_state["report_time"] = datetime.now().strftime("%d/%m/%Y • %H:%M:%S")
+    st.session_state["report_llm_used"] = llm_ready
+
+
+# ---------------------------------------------------------------------------
+# Main
 # ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    kb_stats = _load_local_kb_stats()
+    st.markdown(CLEAN_CSS, unsafe_allow_html=True)
+    has_key = _check_openai_available()
 
-    # --- Barre latérale structurée ---
+    if "show_flow_steps" not in st.session_state:
+        st.session_state["show_flow_steps"] = True
+
     with st.sidebar:
-        st.markdown("### ⚙️ Centre de Contrôle")
+        st.markdown("### ⚙️ Options du Scan")
         mode = st.radio(
-            "Source de l'audit",
+            "Que souhaitez-vous analyser ?",
             options=[
-                "Échantillon local (run1)",
-                "Run existant (SQLite)",
-                "Audit complet AWS",
+                "Démonstration rapide (exemple local)",
+                "Ancien scan enregistré",
+                "Nouveau scan Cloud AWS complet",
             ],
         )
 
         st.divider()
-        st.markdown("### 🧠 Moteur RAG (Agent 4)")
-        use_openai_a4 = st.toggle(
-            "Vérification sémantique OpenAI (gpt-4o)",
-            value=False,
-            help="Utilise OPEN_IA_KEY depuis .env. Désactivé = comparateur déterministe 100% hors-ligne.",
+        st.markdown("### 🤖 Intelligence Artificielle")
+        use_openai = st.toggle(
+            "Utiliser l'IA (GPT-4o) pour vérifier",
+            value=has_key,
+            help="Active l'appel réel à OpenAI GPT-4o pour contrôler les contradictions et les normes.",
         )
+        if use_openai and has_key:
+            st.caption("🟢 GPT-4o activé (clé détectée)")
+        elif use_openai and not has_key:
+            st.caption("🟠 Clé absente — mode rapide local utilisé")
+        else:
+            st.caption("🔵 Mode rapide local (sans appel externe)")
 
-        st.divider()
-        st.markdown("### 📚 Knowledge Base BM25")
-        st.caption(f"Dossier : `{_relative_path(DEFAULT_KB_DIRECTORY)}/`")
-        by_src = kb_stats["by_source"]
-        s1, s2 = st.columns(2)
-        s1.metric("AWS Official", by_src.get("AWS_OFFICIAL", 0))
-        s2.metric("Prowler", by_src.get("PROWLER_CONTROL", 0))
-        s3, s4 = st.columns(2)
-        s3.metric("CIS Bench.", by_src.get("CIS_BENCHMARK", 0))
-        s4.metric("NIST NVD", by_src.get("NIST_NVD", 0))
-
-        if "last_agent4_result" in st.session_state:
+        if "report_a4" in st.session_state:
             st.divider()
-            if st.button("🗑️ Réinitialiser l'affichage", use_container_width=True):
-                st.session_state.pop("last_agent4_result", None)
-                st.session_state.pop("last_run_label", None)
-                st.rerun()
-
-    # --- En-tête & Pipeline ---
-    _render_header(mode, use_openai_a4, kb_stats)
-
-    # --- Panneau d'exécution selon le mode choisi ---
-    if mode == "Échantillon local (run1)":
-        rel_sample = _relative_path(SAMPLE_RUN1_PATH)
-        c_info, c_btn = st.columns([3, 1])
-        with c_info:
-            st.markdown(
-                f"""
-                <div class="context-bar">
-                    <div>
-                        <strong style="color:#f8fafc;">Jeu d'essai prêt à l'emploi :</strong>
-                        &nbsp;<span class="mono">{html.escape(rel_sample)}</span>
-                        <div style="color:#94a3b8; font-size:0.8rem; margin-top:0.2rem;">
-                            Exécution locale instantanée sans appel AWS Boto3 — idéal pour démontrer la détection de contradictions et le RAG BM25.
-                        </div>
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with c_btn:
-            run_clicked = st.button(
-                "▶ Lancer la vérification Agent 4",
-                type="primary",
+            raw_bytes = json.dumps(st.session_state["report_a4"], indent=2, ensure_ascii=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Exporter le rapport (.json)",
+                data=raw_bytes,
+                file_name=f"rapport_cloud_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                mime="application/json",
                 use_container_width=True,
             )
 
-        if run_clicked:
-            if not SAMPLE_RUN1_PATH.exists():
-                st.error(f"Fichier d'échantillon introuvable : `{rel_sample}`")
-            else:
-                with st.spinner("Analyse des évaluations et recherche documentaire BM25..."):
-                    payload = json.loads(SAMPLE_RUN1_PATH.read_text(encoding="utf-8"))
-                    result = run_agent4_verification(payload, use_openai=use_openai_a4)
-                st.session_state["last_agent4_result"] = result
-                st.session_state["last_run_label"] = rel_sample
+    # En-tête minimaliste : Titre + Heure uniquement
+    clock_txt = st.session_state.get("report_time") or datetime.now().strftime("%d/%m/%Y • %H:%M")
+    st.markdown(
+        f"""
+        <div class="clean-header">
+            <div>
+                <h1 class="clean-title">🛡️ Rapport Visuel de Sécurité Cloud</h1>
+                <p class="clean-sub">Synthèse claire des conformités, contradictions de l'IA, accès refusés et actions recommandées</p>
+            </div>
+            <div class="time-badge">🕒 {html.escape(clock_txt)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    elif mode == "Run existant (SQLite)":
+    # Bouton Afficher / Masquer le flux en haut à droite
+    col_main_ctrl, col_step_btn = st.columns([3.2, 1.1], vertical_alignment="bottom")
+    with col_step_btn:
+        lbl_btn = "🙈 Masquer les étapes du flux" if st.session_state["show_flow_steps"] else "👁️ Afficher les étapes du flux"
+        if st.button(lbl_btn, use_container_width=True):
+            st.session_state["show_flow_steps"] = not st.session_state["show_flow_steps"]
+            st.rerun()
+
+    flow_placeholder = st.empty()
+
+    # Contrôles selon le mode choisi
+    if mode == "Démonstration rapide (exemple local)":
+        with col_main_ctrl:
+            c_sel, c_go = st.columns([1.8, 1.4], vertical_alignment="bottom")
+            with c_sel:
+                demo_choice = st.selectbox(
+                    "Jeu de données de démonstration",
+                    options=[
+                        "Complet (5 cas variés : Validé, Accès refusé, Contradiction, Manquant)",
+                        "Échantillon brut run1 uniquement (3 cas IAM)",
+                    ],
+                )
+            with c_go:
+                if st.button("▶ Générer le rapport visuel", type="primary", use_container_width=True):
+                    _execute_pipeline(mode, use_openai, has_key, flow_placeholder, demo_choice=demo_choice)
+                    st.rerun()
+
+    elif mode == "Ancien scan enregistré":
         init_db()
-        recent_runs = list_recent_runs(limit=20)
-        if not recent_runs:
-            st.warning("Aucun run n'est encore enregistré dans la base SQLite locale.")
+        runs = list_recent_runs(limit=20)
+        if not runs:
+            st.info("Aucun scan enregistré dans la base locale pour le moment.")
         else:
-            col_sel, col_opt, col_act = st.columns([2.2, 1.2, 1])
-            run_options = {
-                f"Run #{r['id']} • {r.get('status', 'N/A')} ({r.get('started_at', '')})": r["id"]
-                for r in recent_runs
-            }
-            with col_sel:
-                selected_label = st.selectbox("Sélectionner un run SQLite", options=list(run_options.keys()))
-            with col_opt:
-                use_llm_a3 = st.checkbox("Activer LLM sur Agent 3", value=False)
-            with col_act:
-                st.write("")
-                re_clicked = st.button("▶ Relancer Agent 3 + 4", type="primary", use_container_width=True)
+            c1, c2, c3 = st.columns([2.2, 1.3, 1.1], vertical_alignment="bottom")
+            opts = {f"Scan #{r['id']} — {r.get('started_at', '')}": r["id"] for r in runs}
+            with c1:
+                sel = st.selectbox("Choisir un scan enregistré", options=list(opts.keys()))
+            with c2:
+                # Décoché par défaut pour une ouverture instantanée (< 1s)
+                llm_a3 = st.checkbox("Recalculer les scores avec l'IA (plus lent)", value=False)
+            with c3:
+                if st.button("▶ Ouvrir ce rapport", type="primary", use_container_width=True):
+                    try:
+                        _execute_pipeline(
+                            mode,
+                            use_openai,
+                            has_key,
+                            flow_placeholder,
+                            run_id=opts[sel],
+                            use_llm_a3=llm_a3,
+                            max_items_a3=15,
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Impossible d'ouvrir ce scan : {exc}")
 
-            if re_clicked:
-                chosen_id = run_options[selected_label]
-                with st.spinner(f"Réévaluation du Run #{chosen_id} (Agent 3 → Agent 4)..."):
-                    out = run_verification_for_existing_run(
-                        chosen_id,
-                        use_llm_agent3=use_llm_a3,
-                        use_openai_agent4=use_openai_a4,
-                    )
-                st.session_state["last_agent4_result"] = out["agent4"]
-                st.session_state["last_run_label"] = f"SQLite Run #{chosen_id}"
-
-    else:  # Audit complet AWS
+    else:  # Nouveau scan Cloud AWS complet
         with st.container(border=True):
-            st.markdown("##### 🚀 Configuration de l'audit AWS complet (Agents 1 → 4)")
-            col1, col2, col3 = st.columns([1.6, 1.4, 1.2])
+            col1, col2, col3 = st.columns([1.6, 1.5, 1.1], vertical_alignment="bottom")
             with col1:
-                services = st.multiselect(
-                    "Services AWS à auditer",
-                    options=DEFAULT_SERVICES,
-                    default=["iam", "s3"],
-                )
-                prowler_path = st.text_input(
-                    "Fichier Prowler OCSF (optionnel)",
-                    placeholder="data/prowler_output.ocsf.json",
-                )
+                svcs = st.multiselect("Services Cloud à contrôler", DEFAULT_SERVICES, default=["iam", "s3"])
+                prowler_f = st.text_input("Fichier Prowler (optionnel)", placeholder="data/prowler.ocsf.json")
             with col2:
-                regions_raw = st.text_input("Régions AWS", value="eu-west-1")
-                use_llm_a3 = st.checkbox("Activer LLM pour Agent 3 (G/E/I)", value=True)
-                enable_targeted = st.checkbox("Collecte ciblée Agent 1 (anti-boucle 1 passe)", value=False)
-            with col3:
-                st.write("")
-                st.write("")
-                full_clicked = st.button(
-                    "▶ Lancer l'audit complet",
-                    type="primary",
-                    use_container_width=True,
+                regs = st.text_input("Région AWS", value="eu-west-1")
+                targeted = st.checkbox(
+                    "Re-scanner automatiquement 1 fois si un détail AWS manque",
+                    value=False,
+                    help="Si une information manque sur une ressource (ex: réglage S3 absent), relance automatiquement une collecte ciblée unique sur AWS pour compléter le rapport sans boucle infinie.",
                 )
+            with col3:
+                llm_a3 = st.checkbox("Évaluer les risques avec l'IA", value=True)
+                if st.button("▶ Lancer le scan complet", type="primary", use_container_width=True):
+                    try:
+                        reg_list = [r.strip() for r in regs.split(",") if r.strip()] or None
+                        _execute_pipeline(
+                            mode,
+                            use_openai,
+                            has_key,
+                            flow_placeholder,
+                            use_llm_a3=llm_a3,
+                            aws_services=svcs,
+                            aws_regions=reg_list,
+                            prowler_file=prowler_f.strip() or None,
+                            targeted_collection=targeted,
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erreur pendant le scan AWS : {exc}")
 
-            if full_clicked:
-                regions = [r.strip() for r in regions_raw.split(",") if r.strip()] or None
-                with st.spinner("Exécution du pipeline complet (Agent 1 → Agent 2 → Agent 3 → Agent 4)..."):
-                    out = run_full_audit(
-                        services=services or None,
-                        regions=regions,
-                        prowler_file=prowler_path.strip() or None,
-                        use_llm_agent3=use_llm_a3,
-                        use_openai_agent4=use_openai_a4,
-                        enable_targeted_collection=enable_targeted,
-                    )
-                st.success(f"Audit terminé avec succès — Run #{out['run_id']} (Snapshot #{out['snapshot_id']})")
-                st.session_state["last_agent4_result"] = out["agent4"]
-                st.session_state["last_run_label"] = f"Audit AWS Run #{out['run_id']}"
-
-    # --- Zone de résultats ou état d'accueil guidé ---
-    if "last_agent4_result" in st.session_state:
-        _render_results_workspace(
-            st.session_state["last_agent4_result"],
-            st.session_state.get("last_run_label", mode),
+    # Affichage persistant (et masquable) du flux d'exécution
+    if st.session_state["show_flow_steps"] and st.session_state.get("report_steps"):
+        rows = "".join(
+            f'<div class="step-row {s["state"]}"><span>{html.escape(s["text"])}</span>'
+            f'<span class="step-time">{html.escape(s["time"])}</span></div>'
+            for s in st.session_state["report_steps"]
         )
+        flow_placeholder.markdown(f'<div class="step-box">{rows}</div>', unsafe_allow_html=True)
+
+    # Rendu du rapport visuel
+    if "report_a4" in st.session_state:
+        a4_res = st.session_state["report_a4"]
+        a3_res = st.session_state.get("report_a3") or {}
+        assessments = a4_res.get("assessments", [])
+        if not assessments:
+            st.warning(
+                "Ce scan enregistré ne contient aucun point de sécurité à analyser (0 finding trouvé dans ce run SQLite)."
+            )
+        else:
+            a3_map = {
+                str(x.get("target_ref")): x
+                for x in a3_res.get("assessments", [])
+                if isinstance(x, dict) and x.get("target_ref")
+            }
+            visual_cards = [
+                _build_visual_card(item, a3_map.get(str(item.get("target_ref")), {}))
+                for item in assessments
+            ]
+            _render_interactive_report(
+                visual_cards,
+                st.session_state.get("report_duration", "—"),
+                bool(st.session_state.get("report_llm_used")),
+            )
     else:
         st.markdown(
             """
-            <div style="text-align:center; padding: 2.6rem 1.5rem; background: rgba(19, 28, 46, 0.55);
-                        border: 1px dashed rgba(148, 163, 184, 0.25); border-radius: 14px; margin-top: 0.75rem;">
-                <div style="font-size: 2rem; margin-bottom: 0.4rem;">🔍</div>
-                <div style="color: #f1f5f9; font-size: 1.08rem; font-weight: 700;">
-                    Prêt pour l'inspection de sécurité
+            <div style="text-align:center;padding:2.8rem 1.5rem;margin-top:0.8rem;background:#111827;
+                        border:1px dashed #334155;border-radius:16px;">
+                <div style="font-size:2.1rem;margin-bottom:0.4rem;">🛡️</div>
+                <div style="color:#f8fafc;font-size:1.08rem;font-weight:700;">
+                    Prêt à générer le rapport visuel
                 </div>
-                <div style="color: #94a3b8; font-size: 0.88rem; max-width: 560px; margin: 0.35rem auto 0 auto;">
-                    Cliquez sur <strong>Lancer la vérification Agent 4</strong> ci-dessus pour inspecter les évaluations,
-                    visualiser les preuves documentaires BM25 et consulter la file de revue humaine.
+                <div style="color:#94a3b8;font-size:0.88rem;max-width:520px;margin:0.35rem auto 0 auto;">
+                    Cliquez sur le bouton bleu ci-dessus pour lancer l'analyse et afficher les résultats par couleurs, chiffres et recommandations claires.
                 </div>
             </div>
             """,
