@@ -177,8 +177,11 @@ def analysis(data):
         rows = result[field]
         st.subheader(f"{title} · {len(rows)}")
         st.text(result["status"])
-        if result.get("message"):
-            st.text(result["message"])
+        if isinstance(result, dict):
+            if result.get("message"):
+                st.write(result["message"])
+        elif result is not None:
+            st.caption(f"Détail de collecte : {result}")
         if field=="drifts":
             st.caption(f'Instantané de référence au lancement · {result.get("baseline_snapshot_id") or "non disponible"}   /   Actuel · {data.get("snapshot_id")}')
             st.caption("Vérifiez les périmètres et les refus avant d’interpréter un retrait.")
@@ -209,8 +212,11 @@ def render(source, data, timestamp, elapsed):
         st.caption("Démonstration uniquement. Les scores absents sont affichés par un tiret. Aucun compte AWS interrogé.")
     elif "archive" not in data:
         for result in data["agent2"].values():
-            if result.get("message"):
-                st.text(result["message"])
+            if isinstance(result, dict):
+                if result.get("message"):
+                    st.write(result["message"])
+            elif result is not None:
+                st.caption(f"Détail de collecte : {result}")
     tabs = st.tabs(["Vue d’ensemble","Risques et alertes","Infrastructure","Dérives et contrôles","Journal"])
     with tabs[0]:
         overview(data,items,checks)
