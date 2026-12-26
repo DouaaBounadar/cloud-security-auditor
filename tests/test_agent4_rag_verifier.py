@@ -10,6 +10,8 @@ from pathlib import Path
 import json
 import unittest
 from typing import Any, Dict, List
+import os
+from dotenv import load_dotenv
 
 from agents.agent4_alert_detector import (
     ALERT_CONTRADICTION,
@@ -1369,7 +1371,7 @@ class TestAgent4RagVerifier(unittest.TestCase):
 
         verifier = build_openai_rag_verifier(
             api_key="sk-test-local-only",
-            model="gpt-4o",
+            model=os.getenv("GEMINI_MODEL"),,
             load_env=False,
             http_post=_fake_post,
         )
@@ -1402,7 +1404,7 @@ class TestAgent4RagVerifier(unittest.TestCase):
 
         failing_verifier = build_openai_rag_verifier(
             api_key="sk-test-local-only",
-            model="gpt-4o",
+            model=os.getenv("GEMINI_MODEL"),,
             load_env=False,
             http_post=_failing_post,
         )

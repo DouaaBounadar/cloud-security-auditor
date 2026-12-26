@@ -46,9 +46,16 @@ def history(row):
         for item in items:
             item[field] = json.loads(item.pop(field + "_json"))
         a2[section] = {table: items, "status": "Archives · statut non conservé"}
+    recs = read_rows("SELECT * FROM recommendations WHERE run_id=?", (rid,))
+    for rec in recs:
+        raw_steps = rec.pop("remediation_steps_json", "[]")
+        try:
+            rec["remediation_steps"] = json.loads(raw_steps) if raw_steps else []
+        except (json.JSONDecodeError, TypeError, ValueError):
+            rec["remediation_steps"] = []
     return {"run_id": rid, "snapshot_id": row["snapshot_id"],
             "agent1": json.loads(snap["payload_json"]), "agent2": a2,
-            "agent3": {"assessments": scores}, "archive": row}
+            "agent3": {"assessments": scores}, "recommendations": recs, "archive": row}
 
 
 def replay(row, persist, **options):

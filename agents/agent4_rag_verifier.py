@@ -1733,7 +1733,7 @@ def build_openai_rag_verifier(
     load_env: bool = True,
     http_post: Optional[Callable[..., Any]] = None,
 ) -> Optional[LLMVerifierCallback]:
-    """Construit un callback ``llm_verifier`` compatible OpenAI (``OPEN_IA_KEY`` / ``OPENAI_API_KEY``).
+    """Construit un callback ``llm_verifier`` compatible GIMINI (``GEMINI_API_KEY`` ).
 
     Retourne ``None`` si aucune clé API n'est disponible, ce qui permet à
     ``verify_alert_with_rag()`` / ``verify_agent4_alerts()`` de basculer
@@ -1754,9 +1754,8 @@ def build_openai_rag_verifier(
         resolved_key = api_key.strip()
     else:
         resolved_key = (
-            os.getenv("OPEN_IA_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or ""
+            os.getenv("GEMINI_API_KEY")
+           
         ).strip()
     if not resolved_key:
         return None

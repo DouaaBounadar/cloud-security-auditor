@@ -130,8 +130,25 @@ Réponds UNIQUEMENT avec un objet JSON valide respectant ce schéma :
   },
   "contradictions": ["string"],
   "uncertainties": ["string"],
-  "global_summary": "string"
+  "global_summary": "string",
+  "recommendations": [
+    {
+      "title": "string (titre court et accessible)",
+      "solution": "string (solution concrète proposée en langage simple)",
+      "steps": ["string (étape concrète pour appliquer la solution)"],
+      "why": "string (pourquoi cette solution est proposée)",
+      "precautions": "string (précautions à prendre avant application)",
+      "consequences": "string (conséquences éventuelles de la remédiation)"
+    }
+  ]
 }
+
+RÈGLES SUPPLÉMENTAIRES POUR recommendations :
+- Rédige les recommandations en français, dans un langage accessible aux non-experts.
+- Appuie-toi uniquement sur les éléments réellement présents dans le contexte fourni.
+- Ne présente jamais une recommandation comme une action déjà exécutée.
+- Si les informations sont insuffisantes pour confirmer le problème, indique clairement qu'il faut vérifier la configuration avant toute modification.
+- Si aucune recommandation pertinente ne peut être formulée à partir du contexte, retourne une liste vide [].
 """
 
 
@@ -1148,6 +1165,67 @@ def _call_llm_for_gei(
 # ÉTAPE 3 : FALLBACK DÉTERMINISTE
 # ==============================================================================
 
+def _normalize_llm_recommendations(raw: Any) -> list[dict[str, Any]]:
+    """Valide et normalise défensivement les recommandations réellement retournées par le LLM.
+
+    Ne fabrique jamais de recommandation : les entrées vides ou invalides sont ignorées.
+    """
+    if not isinstance(raw, list):
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if text:
+                normalized.append({
+                    "title": "Solution proposée par le LLM",
+                    "solution": text,
+                    "steps": [],
+                    "why": "",
+                    "precautions": "",
+                    "consequences": "",
+                })
+            continue
+
+        if not isinstance(entry, dict):
+            continue
+
+        title = str(entry.get("title") or "").strip() if isinstance(entry.get("title"), str) else ""
+        solution = str(entry.get("solution") or "").strip() if isinstance(entry.get("solution"), str) else ""
+        raw_steps = entry.get("steps")
+        steps = (
+            [s.strip() for s in raw_steps if isinstance(s, str) and s.strip()]
+            if isinstance(raw_steps, list)
+            else []
+        )
+        why = str(entry.get("why") or "").strip() if isinstance(entry.get("why"), str) else ""
+        precautions = (
+            str(entry.get("precautions") or "").strip()
+            if isinstance(entry.get("precautions"), str)
+            else ""
+        )
+        consequences = (
+            str(entry.get("consequences") or "").strip()
+            if isinstance(entry.get("consequences"), str)
+            else ""
+        )
+
+        if not any([title, solution, steps]):
+            continue
+
+        normalized.append({
+            "title": title or "Solution proposée par le LLM",
+            "solution": solution,
+            "steps": steps,
+            "why": why,
+            "precautions": precautions,
+            "consequences": consequences,
+        })
+
+    return normalized
+
+
 def _deterministic_fallback_gei(
     context: dict[str, Any],
     reason: str,
@@ -1240,6 +1318,8 @@ def _deterministic_fallback_gei(
         "global_summary": (
             f"Évaluation de secours déterministe : {reason}"
         ),
+        "recommendations": [],
+        "recommendations_status": "UNAVAILABLE_FALLBACK",
     }
 
 
@@ -1656,6 +1736,13 @@ def evaluate_run_risks(
         if use_llm:
             try:
                 llm_proposal = _call_llm_for_gei(context)
+                normalized_recs = _normalize_llm_recommendations(
+                    llm_proposal.get("recommendations")
+                )
+                llm_proposal["recommendations"] = normalized_recs
+                llm_proposal["recommendations_status"] = (
+                    "AVAILABLE" if normalized_recs else "UNAVAILABLE_NOT_GENERATED"
+                )
 
             except Exception as exc:
                 mode = "deterministic_fallback"
