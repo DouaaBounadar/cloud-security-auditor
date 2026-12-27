@@ -26,6 +26,18 @@ ACCESS_DENIED_CODES = {
 	"UnauthorizedException",
 	"UnauthorizedOperation",
 }
+# Marque une propriété dont la collecte a échoué (à distinguer d'une configuration absente).
+UNAVAILABLE_PROPERTY = {"_collection_status": "UNAVAILABLE"}
+# États stables de get_trail_status, sans horodatage de livraison ni ResponseMetadata.
+STABLE_TRAIL_STATUS_KEYS = (
+	"IsLogging",
+	"LatestDeliveryError",
+	"LatestNotificationError",
+	"LatestCloudWatchLogsDeliveryError",
+	"LatestDigestDeliveryError",
+)
+
+
 def _utc_now() -> datetime:
 	return datetime.now(timezone.utc)
 
@@ -387,7 +399,7 @@ def _collect_s3_resources(context: _ScanContext) -> None:
 			bucket_region = location.get("LocationConstraint") or "us-east-1"
 			if bucket_region == "EU":
 				bucket_region = "eu-west-1"
-		properties["location"] = bucket_region
+		properties["location"] = bucket_region if location_ok or bucket_region else dict(UNAVAILABLE_PROPERTY)
 		for operation, output_key, property_key, absent_codes in (
 			("get_public_access_block", "PublicAccessBlockConfiguration", "public_access_block", {"NoSuchPublicAccessBlockConfiguration"}),
 			("get_bucket_encryption", "ServerSideEncryptionConfiguration", "encryption", {"ServerSideEncryptionConfigurationNotFoundError"}),
@@ -403,8 +415,8 @@ def _collect_s3_resources(context: _ScanContext) -> None:
 			)
 			if succeeded:
 				properties[property_key] = result.get(output_key) if result else None
-			elif any(error["service"] == "s3" and error["operation"] == operation for error in context.errors):
-				properties[property_key] = None
+			else:
+				properties[property_key] = dict(UNAVAILABLE_PROPERTY)
 		_add_resource(
 			context,
 			service="s3",
@@ -477,6 +489,8 @@ def _collect_kms_resources(context: _ScanContext, regions: Sequence[str]) -> Non
 				"kms", "describe_key", lambda key_id=key_id: client.describe_key(KeyId=key_id), region=region
 			)
 			properties: dict[str, Any] = dict(metadata.get("KeyMetadata", {}) if described and metadata else key)
+			if not described:
+				properties.update(UNAVAILABLE_PROPERTY)
 			rotation, rotation_ok = context.call(
 				"kms",
 				"get_key_rotation_status",
@@ -486,6 +500,8 @@ def _collect_kms_resources(context: _ScanContext, regions: Sequence[str]) -> Non
 			)
 			if rotation_ok and rotation:
 				properties["rotation_enabled"] = rotation.get("KeyRotationEnabled")
+			elif not rotation_ok:
+				properties["rotation_enabled"] = dict(UNAVAILABLE_PROPERTY)
 			arn = properties.get("Arn") or key.get("KeyArn")
 			_add_resource(
 				context,
@@ -595,12 +611,18 @@ def _collect_cloudtrail_resources(context: _ScanContext, regions: Sequence[str])
 				"cloudtrail", "get_trail_status", lambda name=name: client.get_trail_status(Name=name), region=region
 			)
 			if status_ok and status:
-				properties["trail_status"] = status
+				properties["trail_status"] = {key: status[key] for key in STABLE_TRAIL_STATUS_KEYS if key in status}
+			elif not status_ok:
+				properties["trail_status"] = dict(UNAVAILABLE_PROPERTY)
 			selectors, selectors_ok = context.call(
 				"cloudtrail", "get_event_selectors", lambda name=name: client.get_event_selectors(TrailName=name), region=region
 			)
 			if selectors_ok and selectors:
-				properties["event_selectors"] = selectors
+				properties["event_selectors"] = {
+					key: value for key, value in selectors.items() if key != "ResponseMetadata"
+				}
+			elif not selectors_ok:
+				properties["event_selectors"] = dict(UNAVAILABLE_PROPERTY)
 			_add_resource(
 				context,
 				service="cloudtrail",

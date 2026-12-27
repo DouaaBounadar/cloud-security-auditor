@@ -21,7 +21,7 @@ class TestGlobalOrchestrator(unittest.TestCase):
 
         def fake_cartography(**kwargs: Any) -> Dict[str, Any]:
             call_order.append("agent1")
-            return {"status": "COMPLETED", "resources": [{"resource_id": "bucket-1"}]}
+            return {"scan_metadata": {"status": "COMPLETED"}, "resources": [{"resource_id": "bucket-1"}]}
 
         def fake_save(scan_result: Dict[str, Any], **kwargs: Any) -> Dict[str, int]:
             call_order.append("save_db")
@@ -31,7 +31,7 @@ class TestGlobalOrchestrator(unittest.TestCase):
             call_order.append("agent2")
             self.assertEqual(kwargs["run_id"], 42)
             self.assertEqual(kwargs["snapshot_id"], 100)
-            return {"findings_imported": 1, "drifts_detected": 0}
+            return {"security_analysis": {"summary": {"total": 1}}}
 
         def fake_eval(**kwargs: Any) -> Dict[str, Any]:
             call_order.append("agent3")
@@ -71,6 +71,7 @@ class TestGlobalOrchestrator(unittest.TestCase):
         self.assertEqual(result["snapshot_id"], 100)
         self.assertEqual(result["summary"]["resources_collected"], 1)
         self.assertEqual(result["summary"]["findings_imported"], 1)
+        self.assertEqual(result["summary"]["agent1_status"], "COMPLETED")
         self.assertEqual(
             result["agent4"]["assessments"][0]["assessment_status"],
             ASSESSMENT_STATUS_VALIDATED,
@@ -80,17 +81,22 @@ class TestGlobalOrchestrator(unittest.TestCase):
         """Avec enable_targeted_collection=True, Agent 4 déclenche 1 passe Agent 1 + réévaluation Agent 3."""
         eval_calls = 0
         carto_calls = 0
+        merges: List[tuple] = []
 
         def fake_cartography(**kwargs: Any) -> Dict[str, Any]:
             nonlocal carto_calls
             carto_calls += 1
-            return {"status": "COMPLETED", "resources": []}
+            return {"scan_metadata": {"status": "COMPLETED"}, "resources": []}
 
         def fake_save(scan_result: Dict[str, Any], **kwargs: Any) -> Dict[str, int]:
             return {"run_id": 7, "snapshot_id": 70 + carto_calls}
 
+        def fake_merge(run_id: int, snapshot_id: int, scan: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+            merges.append((run_id, snapshot_id))
+            return {"run_id": run_id, "snapshot_id": snapshot_id}
+
         def fake_analysis(**kwargs: Any) -> Dict[str, Any]:
-            return {"findings_imported": 1}
+            return {"security_analysis": {"summary": {"total": 1}}}
 
         def fake_eval(**kwargs: Any) -> Dict[str, Any]:
             nonlocal eval_calls
@@ -127,11 +133,13 @@ class TestGlobalOrchestrator(unittest.TestCase):
             knowledge_base=KnowledgeBase([]),
             cartography_fn=fake_cartography,
             save_cartography_fn=fake_save,
+            merge_targeted_fn=fake_merge,
             analysis_fn=fake_analysis,
             evaluation_fn=fake_eval,
         )
 
         self.assertEqual(carto_calls, 2)  # 1 scan initial + 1 collecte ciblée
+        self.assertEqual(merges, [(7, 71)])  # fusion dans le run initial
         self.assertEqual(eval_calls, 2)   # 1 éval initiale + 1 réévaluation
         self.assertEqual(result["agent4"]["summary"]["collection_passes_executed"], 1)
         self.assertEqual(

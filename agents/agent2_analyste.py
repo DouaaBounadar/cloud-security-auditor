@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from database import (
+    GLOBAL_SERVICES,
     get_active_baseline,
     get_connection,
     get_snapshot_resources,
@@ -16,13 +17,108 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _resource_key(resource: dict[str, Any]) -> tuple[str, str, str]:
+# Métadonnées de réponse, métriques et horodatages de livraison : jamais une dérive.
+VOLATILE_PROPERTY_KEYS = frozenset(
+    {
+        "ResponseMetadata",
+        "storedBytes",
+        "LatestDeliveryTime",
+        "LatestDeliveryAttemptTime",
+        "LatestDeliveryAttemptSucceeded",
+        "LatestNotificationTime",
+        "LatestNotificationAttemptTime",
+        "LatestNotificationAttemptSucceeded",
+        "LatestCloudWatchLogsDeliveryTime",
+        "LatestDigestDeliveryTime",
+        "StartLoggingTime",
+        "StopLoggingTime",
+        "TimeLoggingStarted",
+        "TimeLoggingStopped",
+    }
+)
+
+
+def _resource_key(resource: dict[str, Any]) -> tuple[str, str, str, str]:
     """Clé stable pour comparer une ressource entre deux snapshots."""
     return (
         str(resource.get("service", "unknown")),
         str(resource.get("resource_type", "unknown")),
         str(resource.get("resource_id", "unknown")),
+        str(resource.get("region") or "global"),
     )
+
+
+def _align_unknown_regions(
+    source: dict[tuple[str, str, str, str], dict[str, Any]],
+    reference: dict[tuple[str, str, str, str], dict[str, Any]],
+) -> dict[tuple[str, str, str, str], dict[str, Any]]:
+    """Rattache un bucket de région inconnue (GetBucketLocation refusé) à son homologue.
+
+    Un nom de bucket S3 est unique : sans cela, le refus produirait un faux ADDED.
+    """
+    aligned = {}
+    for key, resource in source.items():
+        if key[0] == "s3" and key[3] == "global" and key not in reference:
+            matches = [other for other in reference if other[:3] == key[:3]]
+            if len(matches) == 1:
+                key = matches[0]
+        aligned[key] = resource
+    return aligned
+
+
+def _strip_volatile(value: Any) -> Any:
+    """Retire récursivement les clés volatiles avant comparaison."""
+    if isinstance(value, dict):
+        return {k: _strip_volatile(v) for k, v in value.items() if k not in VOLATILE_PROPERTY_KEYS}
+    if isinstance(value, list):
+        return [_strip_volatile(item) for item in value]
+    return value
+
+
+def _is_unavailable(value: Any) -> bool:
+    """Indique une donnée qu'Agent 1 n'a pas pu collecter (erreur ou refus)."""
+    return isinstance(value, dict) and value.get("_collection_status") == "UNAVAILABLE"
+
+
+def _load_collection_scope(snapshot_id: int, db_path: str | Path | None) -> dict[str, Any]:
+    """Charge les statuts, régions et erreurs de collecte du run d'un snapshot."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT s.payload_json, r.services_attempted_json, r.regions_json, r.region
+            FROM snapshots s JOIN collection_runs r ON r.id = s.run_id
+            WHERE s.id = ?
+            """,
+            (snapshot_id,),
+        ).fetchone()
+    if row is None:
+        return {"services": {}, "regions": [], "errors": []}
+    services = json.loads(row["services_attempted_json"] or "{}")
+    return {
+        "services": services if isinstance(services, dict) else {},
+        "regions": json.loads(row["regions_json"] or "[]") or [row["region"]],
+        "errors": json.loads(row["payload_json"]).get("errors") or [],
+    }
+
+
+def _was_collected(resource: dict[str, Any], scope: dict[str, Any]) -> bool:
+    """Vrai si le service (et la région) de la ressource a été collecté avec succès."""
+    service, region = resource.get("service"), resource.get("region")
+    regional = service not in GLOBAL_SERVICES
+    record = scope["services"].get(service)
+    if not isinstance(record, dict):
+        return False
+    if any(
+        err.get("service") == service
+        and (not regional or err.get("region") in (None, region))
+        for err in scope["errors"]
+    ):
+        return False
+    operations = record.get("operations") or []
+    if operations:
+        relevant = [op for op in operations if not regional or op.get("region") == region]
+        return bool(relevant) and all(op.get("status") == "COMPLETED" for op in relevant)
+    return record.get("status") == "COMPLETED" and (not regional or region in scope["regions"])
 
 
 def _diff_properties(
@@ -31,10 +127,20 @@ def _diff_properties(
 ) -> dict[str, dict[str, Any]]:
     """Calcule les différences clé par clé entre deux dictionnaires de propriétés."""
     changes: dict[str, dict[str, Any]] = {}
+    # Ressource décrite partiellement : ne comparer que les clés connues des deux côtés.
+    partial = _is_unavailable(baseline_props) or _is_unavailable(current_props)
+    baseline_props = _strip_volatile(baseline_props)
+    current_props = _strip_volatile(current_props)
     all_keys = sorted(set(baseline_props.keys()) | set(current_props.keys()))
     for key in all_keys:
+        if key == "_collection_status":
+            continue
+        if partial and (key not in baseline_props or key not in current_props):
+            continue
         old_val = baseline_props.get(key)
         new_val = current_props.get(key)
+        if _is_unavailable(old_val) or _is_unavailable(new_val):
+            continue
         if old_val != new_val:
             changes[key] = {"before": old_val, "after": new_val}
     return changes
@@ -67,6 +173,10 @@ def detect_drift(
 
     base_map = {_resource_key(r): r for r in baseline_resources}
     curr_map = {_resource_key(r): r for r in current_resources}
+    base_map = _align_unknown_regions(base_map, curr_map)
+    curr_map = _align_unknown_regions(curr_map, base_map)
+    scope = _load_collection_scope(snapshot_id, db_path)
+    removals_not_evaluated = 0
 
     detected_at = _utc_now()
     drifts: list[dict[str, Any]] = []
@@ -92,6 +202,9 @@ def detect_drift(
     # Ressources supprimées
     for key in sorted(set(base_map.keys()) - set(curr_map.keys())):
         base = base_map[key]
+        if not _was_collected(base, scope):
+            removals_not_evaluated += 1
+            continue
         drifts.append(
             {
                 "run_id": run_id,
@@ -138,8 +251,8 @@ def detect_drift(
                     """
                     INSERT INTO drifts (
                         run_id, baseline_id, snapshot_id, resource_id,
-                        resource_type, change_type, is_approved, diff_json, detected_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        resource_type, service, change_type, is_approved, diff_json, detected_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item["run_id"],
@@ -147,6 +260,7 @@ def detect_drift(
                         item["snapshot_id"],
                         item["resource_id"],
                         item["resource_type"],
+                        item["service"],
                         item["change_type"],
                         1 if item["is_approved"] else 0,
                         json.dumps(item["diff"], ensure_ascii=False),
@@ -161,7 +275,7 @@ def detect_drift(
         "total": len(drifts),
     }
 
-    return {
+    result = {
         "status": "COMPLETED",
         "baseline_id": baseline["id"],
         "baseline_snapshot_id": baseline["snapshot_id"],
@@ -169,6 +283,12 @@ def detect_drift(
         "drifts": drifts,
         "summary": summary,
     }
+    if removals_not_evaluated:
+        result["message"] = (
+            f"{removals_not_evaluated} ressource(s) de la référence absente(s) de ce scan, non signalée(s) "
+            "comme supprimée(s) : service ou région non collecté avec succès."
+        )
+    return result
 
 
 def _load_ocsf_records(prowler_file: str | Path) -> list[dict[str, Any]]:

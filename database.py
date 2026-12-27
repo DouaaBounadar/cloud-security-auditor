@@ -8,7 +8,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-load_dotenv(dotenv_path=".env")
+load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=False)
 
 VALID_RUN_STATUSES = {"COMPLETED", "PARTIAL", "DENIED", "ERROR"}
 VALID_SOURCE_STATUSES = {
@@ -19,6 +19,8 @@ VALID_SOURCE_STATUSES = {
     "NOT_CONFIGURED",
     "NOT_APPLICABLE",
 }
+# Services AWS dont l'inventaire ne dépend pas des régions sélectionnées.
+GLOBAL_SERVICES = {"iam", "s3"}
 
 
 def _utc_now() -> str:
@@ -41,6 +43,22 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _json_list(raw: str | None) -> list[Any]:
+    """Décode une liste JSON optionnelle ; retourne [] si absente ou invalide."""
+    try:
+        value = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    """Migration légère non destructive pour les bases créées avant l'ajout d'une colonne."""
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db(db_path: str | Path | None = None) -> Path:
     """Crée les tables du stockage central MVP si elles n'existent pas."""
     resolved = get_db_path(db_path)
@@ -54,6 +72,7 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 finished_at TEXT,
                 account_id TEXT,
                 region TEXT,
+                regions_json TEXT,
                 identity_arn TEXT,
                 services_attempted_json TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'ERROR',
@@ -132,6 +151,7 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 snapshot_id INTEGER NOT NULL,
                 resource_id TEXT NOT NULL,
                 resource_type TEXT NOT NULL,
+                service TEXT,
                 change_type TEXT NOT NULL,
                 is_approved INTEGER NOT NULL DEFAULT 0,
                 diff_json TEXT NOT NULL,
@@ -167,8 +187,16 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (run_id) REFERENCES collection_runs(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS agent4_reports (
+                run_id INTEGER PRIMARY KEY REFERENCES collection_runs(id) ON DELETE CASCADE,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
+        _add_column_if_missing(conn, "collection_runs", "regions_json", "TEXT")
+        _add_column_if_missing(conn, "drifts", "service", "TEXT")
     return resolved
 
 
@@ -193,6 +221,10 @@ def save_cartography_result(
     started_at = metadata.get("started_at") or _utc_now()
     finished_at = metadata.get("finished_at") or _utc_now()
 
+    regions = metadata.get("regions") or (
+        [metadata["region"]] if metadata.get("region") else []
+    )
+
     identity = metadata.get("identity") or {}
 
     identity_arn = (
@@ -205,9 +237,9 @@ def save_cartography_result(
         cur = conn.execute(
             """
             INSERT INTO collection_runs (
-                scan_uid, started_at, finished_at, account_id, region,
+                scan_uid, started_at, finished_at, account_id, region, regions_json,
                 identity_arn, services_attempted_json, status, summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 metadata.get("scan_id"),
@@ -215,6 +247,7 @@ def save_cartography_result(
                 finished_at,
                 metadata.get("account_id"),
                 metadata.get("region"),
+                json.dumps(regions),
                 identity_arn,
                 json.dumps(service_statuses, ensure_ascii=False),
                 status,
@@ -284,6 +317,252 @@ def save_cartography_result(
             )
 
     return {"run_id": run_id, "snapshot_id": snapshot_id}
+
+
+def _resource_identity(resource: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Identité d'une ressource dans un snapshot (région ignorée pour les services globaux)."""
+    service = str(resource.get("service") or "unknown")
+    region = "global" if service in GLOBAL_SERVICES else str(resource.get("region") or "global")
+    return (
+        service,
+        str(resource.get("resource_type") or "unknown"),
+        str(resource.get("resource_id") or "unknown"),
+        region,
+    )
+
+
+def _is_unavailable(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("_collection_status") == "UNAVAILABLE"
+
+
+def _merge_properties(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Met à jour les propriétés sans remplacer une valeur connue par une collecte échouée."""
+    if _is_unavailable(new):
+        merged = dict(old)
+        merged.update({k: v for k, v in new.items() if k != "_collection_status"})
+        if not old:
+            merged["_collection_status"] = "UNAVAILABLE"
+    else:
+        merged = dict(new)
+    for key, value in new.items():
+        if _is_unavailable(value) and key in old:
+            merged[key] = old[key]
+    return merged
+
+
+def _merge_service_record(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
+    """Fusionne les opérations d'un service en remplaçant celles des régions recollectées."""
+    if not isinstance(old, dict) or old.get("status") == "NOT_CONFIGURED":
+        return dict(new)
+    new_ops = list(new.get("operations") or [])
+    refreshed = {op.get("region") for op in new_ops}
+    kept_ops = [op for op in old.get("operations") or [] if op.get("region") not in refreshed]
+    operations = kept_ops + new_ops
+    statuses = [op.get("status") for op in operations]
+    if not new_ops:
+        statuses.append(new.get("status"))
+    if not old.get("operations") and not new_ops:
+        statuses.append(old.get("status"))
+    status = next((s for s in ("ERROR", "DENIED") if s in statuses), None)
+    if status is None:
+        status = "COMPLETED" if all(s == "COMPLETED" for s in statuses) else "PARTIAL"
+    return {**old, **new, "status": status, "operations": operations,
+            "operations_attempted": len(operations)}
+
+
+def merge_targeted_cartography_into_run(
+    run_id: int,
+    snapshot_id: int,
+    targeted_scan: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Fusionne une collecte ciblée d'Agent 1 dans un run et un snapshot existants.
+
+    Aucune ressource déjà enregistrée n'est supprimée et aucun ``collection_runs``
+    n'est créé. Retourne notamment ``payload``, le snapshot fusionné.
+    """
+    init_db(db_path)
+    now = _utc_now()
+    added = updated = errors_added = 0
+
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT s.payload_json, r.services_attempted_json, r.region, r.regions_json,
+                   r.status, r.summary_json
+            FROM snapshots s JOIN collection_runs r ON r.id = s.run_id
+            WHERE s.id = ? AND r.id = ?
+            """,
+            (snapshot_id, run_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Snapshot {snapshot_id} introuvable pour le run {run_id}.")
+
+        payload = json.loads(row["payload_json"])
+        metadata = dict(payload.get("scan_metadata") or {})
+
+        # 1. Ressources
+        stored = {
+            _resource_identity(dict(r)): dict(r)
+            for r in conn.execute(
+                "SELECT * FROM resources WHERE run_id = ? AND snapshot_id = ?",
+                (run_id, snapshot_id),
+            ).fetchall()
+        }
+        payload_resources = {
+            _resource_identity(r): r for r in payload.get("resources") or []
+        }
+        for res in targeted_scan.get("resources") or []:
+            key = _resource_identity(res)
+            previous = stored.get(key)
+            properties = res.get("properties") or {}
+            region, arn = res.get("region"), res.get("arn")
+            collected_at = res.get("collected_at") or now
+            if previous:
+                properties = _merge_properties(json.loads(previous["properties_json"]), properties)
+                region = region or previous["region"]
+                arn = arn or previous["arn"]
+                conn.execute(
+                    """
+                    UPDATE resources
+                    SET properties_json = ?, region = ?, arn = ?, collected_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(properties, ensure_ascii=False), region, arn, collected_at, previous["id"]),
+                )
+                updated += 1
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO resources (
+                        run_id, snapshot_id, resource_id, arn, resource_type,
+                        service, region, account_id, source_tool, collected_at, properties_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id, snapshot_id, res.get("resource_id", "unknown"), arn,
+                        res.get("resource_type", "unknown"), res.get("service", "unknown"),
+                        region, res.get("account_id"), res.get("source", "boto3"),
+                        collected_at, json.dumps(properties, ensure_ascii=False),
+                    ),
+                )
+                stored[key] = {
+                    "id": cur.lastrowid, "region": region, "arn": arn,
+                    "properties_json": json.dumps(properties, ensure_ascii=False),
+                }
+                added += 1
+            payload_resources[key] = {
+                **res, "region": region, "arn": arn, "properties": properties,
+            }
+        payload["resources"] = list(payload_resources.values())
+
+        # 2. Erreurs de collecte (sans répéter une erreur identique déjà enregistrée)
+        payload_errors = list(payload.get("errors") or [])
+        known_errors = {
+            (e.get("service"), e.get("operation"), e.get("region"),
+             e.get("error_code") or e.get("code"), e.get("error_message") or e.get("message"))
+            for e in payload_errors
+        }
+        for err in targeted_scan.get("errors") or []:
+            code = err.get("error_code") or err.get("code")
+            message = err.get("error_message") or err.get("message") or ""
+            key_err = (err.get("service"), err.get("operation"), err.get("region"), code, message)
+            if key_err in known_errors:
+                continue
+            known_errors.add(key_err)
+            payload_errors.append(err)
+            err_status = err.get("status", "ERROR")
+            conn.execute(
+                """
+                INSERT INTO collection_errors (
+                    run_id, source_type, service, operation,
+                    error_code, error_message, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id, err.get("source", "boto3"), err.get("service", "unknown"),
+                    err.get("operation", "unknown"), code, message,
+                    err_status if err_status in VALID_SOURCE_STATUSES else "ERROR",
+                    err.get("timestamp") or err.get("occurred_at") or now,
+                ),
+            )
+            errors_added += 1
+        payload["errors"] = payload_errors
+
+        # 3. Statuts de services (un service non sélectionné n'efface rien)
+        services = json.loads(row["services_attempted_json"] or "{}")
+        if not isinstance(services, dict):
+            services = {}
+        targeted_regions: list[str] = []
+        for name, record in (targeted_scan.get("service_statuses") or {}).items():
+            if not isinstance(record, dict) or record.get("status") == "NOT_CONFIGURED":
+                continue
+            services[name] = _merge_service_record(services.get(name), record)
+            if name != "sts":
+                services[name]["resources_collected"] = sum(1 for key in stored if key[0] == name)
+            targeted_regions.extend(
+                op["region"] for op in record.get("operations") or [] if op.get("region")
+            )
+        payload["service_statuses"] = services
+
+        # 4. Métadonnées du run
+        regions = _json_list(row["regions_json"]) or ([row["region"]] if row["region"] else [])
+        regions = list(dict.fromkeys(regions + targeted_regions))
+        region = regions[0] if len(regions) == 1 else None
+        status = row["status"]
+        if errors_added and status == "COMPLETED":
+            status = "PARTIAL"
+        summary = json.loads(row["summary_json"] or "{}")
+        summary["resources_collected"] = len(stored)
+        metadata.update({"region": region, "regions": regions, "status": status})
+        payload["scan_metadata"] = metadata
+        payload["collection_summary"] = summary
+
+        conn.execute(
+            """
+            UPDATE collection_runs
+            SET services_attempted_json = ?, region = ?, regions_json = ?,
+                status = ?, summary_json = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(services, ensure_ascii=False), region, json.dumps(regions),
+                status, json.dumps(summary, ensure_ascii=False), run_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE snapshots SET payload_json = ? WHERE id = ?",
+            (json.dumps(payload, ensure_ascii=False), snapshot_id),
+        )
+
+    return {
+        "run_id": run_id,
+        "snapshot_id": snapshot_id,
+        "resources_added": added,
+        "resources_updated": updated,
+        "errors_added": errors_added,
+        "payload": payload,
+    }
+
+
+def save_agent4_result(
+    run_id: int,
+    agent4_result: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> None:
+    """Enregistre (ou remplace) le rapport d'Agent 4 associé à un run."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO agent4_reports (run_id, payload_json, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                created_at = excluded.created_at
+            """,
+            (run_id, json.dumps(agent4_result, ensure_ascii=False), _utc_now()),
+        )
 
 
 def approve_baseline(

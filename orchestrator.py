@@ -18,7 +18,12 @@ from agents.agent2_analyste import run_analysis
 from agents.agent3_evaluateur import evaluate_run_risks
 from agents.agent4_orchestrator import DEFAULT_KB_DIRECTORY, run_agent4_verification
 from agents.agent4_rag_verifier import KnowledgeBase, LLMVerifierCallback
-from database import init_db, save_cartography_result
+from database import (
+    init_db,
+    merge_targeted_cartography_into_run,
+    save_agent4_result,
+    save_cartography_result,
+)
 
 
 def _build_global_summary(
@@ -38,7 +43,7 @@ def _build_global_summary(
         else None
     )
     findings_count = (
-        agent2_result.get("findings_imported")
+        agent2_result.get("security_analysis", {}).get("summary", {}).get("total")
         if isinstance(agent2_result, Mapping)
         else None
     )
@@ -51,7 +56,11 @@ def _build_global_summary(
     return {
         "run_id": run_id,
         "snapshot_id": snapshot_id,
-        "agent1_status": agent1_result.get("status") if isinstance(agent1_result, Mapping) else "SKIPPED",
+        "agent1_status": (
+            agent1_result.get("scan_metadata", {}).get("status")
+            if isinstance(agent1_result, Mapping)
+            else "SKIPPED"
+        ),
         "resources_collected": resources_count,
         "findings_imported": findings_count,
         "assessments_evaluated": assessments_count,
@@ -82,6 +91,7 @@ def run_full_audit(
     save_cartography_fn: Callable[..., Dict[str, int]] = save_cartography_result,
     analysis_fn: Callable[..., Dict[str, Any]] = run_analysis,
     evaluation_fn: Callable[..., Dict[str, Any]] = evaluate_run_risks,
+    merge_targeted_fn: Callable[..., Dict[str, Any]] = merge_targeted_cartography_into_run,
 ) -> Dict[str, Any]:
     """Exécute le pipeline complet Agent 1 -> Agent 2 -> Agent 3 -> Agent 4."""
     if save_to_db:
@@ -122,25 +132,25 @@ def run_full_audit(
     reevaluation_runner = None
     if enable_targeted_collection:
         def _targeted_collection(args: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal agent1_result
             targeted_scan = cartography_fn(
                 session=session,
                 services=args.get("services"),
                 regions=args.get("regions"),
             )
-            saved_targeted = save_cartography_fn(
-                targeted_scan,
-                is_simulated=is_simulated,
-                db_path=db_path,
-            )
+            # Fusion dans le run courant : c'est lui qu'Agent 3 réévalue ensuite.
+            merged = dict(merge_targeted_fn(run_id, snapshot_id, targeted_scan, db_path=db_path))
+            agent1_result = merged.pop("payload", agent1_result)
             return {
-                "status": targeted_scan.get("status", "COMPLETED"),
-                "persisted": saved_targeted,
+                "status": targeted_scan.get("scan_metadata", {}).get("status", "ERROR"),
+                "persisted": merged,
             }
 
         def _reevaluate_agent3(
             _prev_agent3: Mapping[str, Any], _col_results: List[Dict[str, Any]]
         ) -> Mapping[str, Any]:
-            return evaluation_fn(
+            nonlocal agent3_result
+            agent3_result = evaluation_fn(
                 run_id=run_id,
                 use_llm=use_llm_agent3,
                 max_items=max_items_agent3,
@@ -148,6 +158,7 @@ def run_full_audit(
                 replace_existing=True,
                 db_path=db_path,
             )
+            return agent3_result
 
         collection_runner = _targeted_collection
         reevaluation_runner = _reevaluate_agent3
@@ -162,6 +173,8 @@ def run_full_audit(
         reevaluation_runner=reevaluation_runner,
         max_collection_passes=max_collection_passes,
     )
+    if save_to_db:
+        save_agent4_result(run_id, agent4_result, db_path=db_path)
 
     summary = _build_global_summary(
         run_id=run_id,
@@ -212,6 +225,8 @@ def run_verification_for_existing_run(
         llm_verifier=llm_verifier,
         use_openai=use_openai_agent4,
     )
+    if save_to_db:
+        save_agent4_result(run_id, agent4_result, db_path=db_path)
     summary = _build_global_summary(
         run_id=run_id,
         snapshot_id=None,

@@ -1728,12 +1728,12 @@ def build_openai_rag_verifier(
     *,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
-    api_url: str = "https://api.openai.com/v1/chat/completions",
+    api_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     timeout: float = 30.0,
     load_env: bool = True,
     http_post: Optional[Callable[..., Any]] = None,
 ) -> Optional[LLMVerifierCallback]:
-    """Construit un callback ``llm_verifier`` compatible GIMINI (``GEMINI_API_KEY`` ).
+    """Construit un callback ``llm_verifier`` compatible Gemini (``GEMINI_API_KEY``).
 
     Retourne ``None`` si aucune clé API n'est disponible, ce qui permet à
     ``verify_alert_with_rag()`` / ``verify_agent4_alerts()`` de basculer
@@ -1746,25 +1746,25 @@ def build_openai_rag_verifier(
         try:
             from dotenv import load_dotenv  # type: ignore[import-not-found]
 
-            load_dotenv(override=False)
+            load_dotenv(
+                dotenv_path=Path(__file__).resolve().parents[1] / ".env",
+                override=False,
+            )
         except Exception:
             pass
 
     if api_key is not None:
         resolved_key = api_key.strip()
     else:
-        resolved_key = (
-            os.getenv("GEMINI_API_KEY")
-           
-        ).strip()
+        resolved_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if not resolved_key:
         return None
 
     resolved_model = (
         model
-        or os.getenv("OPENAI_MODEL")
-        or os.getenv("model")
-        or "gpt-4o"
+        or os.getenv("GEMINI_MODEL")
+        or os.getenv("MODEL")
+        or "gemini-2.5-flash"
     ).strip().strip('"').strip("'")
 
     def _verifier(prompt_payload: Dict[str, Any]) -> str:
@@ -1796,11 +1796,11 @@ def build_openai_rag_verifier(
         data = response.json()
         choices = data.get("choices") if isinstance(data, Mapping) else None
         if not isinstance(choices, list) or not choices:
-            raise ValueError("Réponse OpenAI sans champ 'choices'.")
+            raise ValueError("Réponse Gemini sans champ 'choices'.")
         message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
         content = message.get("content") if isinstance(message, Mapping) else None
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Réponse OpenAI sans contenu textuel.")
+            raise ValueError("Réponse Gemini sans contenu textuel.")
         return content
 
     return _verifier

@@ -565,6 +565,8 @@ def _extract_llm_recommendations(
         if normalized:
             items.append(normalized)
 
+    # Une recommandation LLM archivée figure aussi dans les facteurs d'Agent 3.
+    proposal_titles = {item["title"] for item in items}
     for db_rec in db_recommendations or []:
         if not isinstance(db_rec, Mapping):
             continue
@@ -573,7 +575,7 @@ def _extract_llm_recommendations(
             source="Archive SQLite · Recommandation enregistrée",
             approval_status=_clean_text(db_rec.get("approval_status")) or "PENDING",
         )
-        if normalized:
+        if normalized and normalized["title"] not in proposal_titles:
             items.append(normalized)
 
     # Référence Prowler officielle (séparée des recommandations LLM)

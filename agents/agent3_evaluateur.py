@@ -12,9 +12,11 @@ import requests
 from database import get_connection, init_db
 
 
-load_dotenv(dotenv_path=".env")
+load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env", override=False)
 
-OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+# Endpoint Gemini officiel compatible avec le format OpenAI.
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 # ==============================================================================
 # CONFIGURATION DU MODÈLE D'ÉVALUATION
@@ -257,7 +259,7 @@ def _reconstruct_collection_context(
     run_row = conn.execute(
         """
         SELECT id, scan_uid, started_at, finished_at, account_id, region,
-               services_attempted_json, status
+               regions_json, services_attempted_json, status
         FROM collection_runs
         WHERE id = ?
         """,
@@ -316,6 +318,12 @@ def _reconstruct_collection_context(
     if run_row is not None:
         run_data = dict(run_row)
         region_val = run_data.get("region")
+        regions = [
+            r for r in _safe_json_load(run_data.get("regions_json"), default=[])
+            if isinstance(r, str) and r.strip()
+        ]
+        if not regions and isinstance(region_val, str) and region_val.strip():
+            regions = [region_val]
         scan_metadata = {
             "run_id": run_id,
             "scan_id": run_data.get("scan_uid"),
@@ -323,7 +331,7 @@ def _reconstruct_collection_context(
             "finished_at": run_data.get("finished_at"),
             "account_id": run_data.get("account_id"),
             "region": region_val,
-            "regions": [region_val] if isinstance(region_val, str) and region_val.strip() else [],
+            "regions": regions,
             "status": _normalize_collection_status(run_data.get("status")),
         }
 
@@ -1088,23 +1096,22 @@ def _call_llm_for_gei(
     context: dict[str, Any],
     timeout: int = 45,
 ) -> dict[str, Any]:
-    """Interroge OpenAI pour proposer les notes G, E et I."""
+    """Interroge Gemini pour proposer les notes G, E et I."""
     api_key = (
-        os.getenv("OPENAI_API_KEY")
-        or os.getenv("OPEN_IA_KEY")
+        os.getenv("GEMINI_API_KEY")
         or ""
     ).strip().strip('"').strip("'")
 
     model_name = (
-        os.getenv("MODEL")
-        or os.getenv("model")
-        or "gpt-4o-mini"
+        os.getenv("GEMINI_MODEL")
+        or os.getenv("MODEL")
+        or DEFAULT_GEMINI_MODEL
     ).strip().strip('"').strip("'")
 
     if not api_key:
         raise RuntimeError(
-            "Clé API absente : renseigne OPENAI_API_KEY "
-            "ou OPEN_IA_KEY dans le fichier .env."
+            "Clé API absente : renseigne GEMINI_API_KEY "
+            "dans le fichier .env."
         )
 
     user_prompt = (
@@ -1116,7 +1123,7 @@ def _call_llm_for_gei(
     )
 
     response = requests.post(
-        OPENAI_API_URL,
+        GEMINI_API_URL,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -1150,7 +1157,7 @@ def _call_llm_for_gei(
         result = json.loads(content)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError(
-            "Réponse OpenAI absente ou JSON invalide."
+            "Réponse Gemini absente ou JSON invalide."
         ) from exc
 
     if not isinstance(result, dict):
@@ -1359,6 +1366,12 @@ def _context_evidence_catalog(
     return catalog
 
 
+# Valeurs trop génériques pour constituer seules une preuve : exiger ``chemin=valeur``.
+GENERIC_EVIDENCE_LITERALS = frozenset(
+    {"true", "false", "null", "none", "fail", "pass", "info", "high"}
+)
+
+
 def _evidence_is_supported(
     evidence: Any,
     catalog: list[str],
@@ -1384,6 +1397,7 @@ def _evidence_is_supported(
 
         if (
             len(normalized_source) >= 4
+            and normalized_source not in GENERIC_EVIDENCE_LITERALS
             and normalized_source in normalized_evidence
         ):
             return True
@@ -1917,6 +1931,40 @@ def evaluate_run_risks(
                         assessed_at,
                     ),
                 )
+
+                if replace_existing:
+                    conn.execute(
+                        """
+                        DELETE FROM recommendations
+                        WHERE run_id = ?
+                          AND target_ref = ?
+                        """,
+                        (run_id, assessment["target_ref"]),
+                    )
+
+                for rec in assessment["factors"]["llm_proposal"].get("recommendations") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO recommendations (
+                            run_id,
+                            target_ref,
+                            title,
+                            explanation,
+                            remediation_steps_json,
+                            approval_status,
+                            created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+                        """,
+                        (
+                            run_id,
+                            assessment["target_ref"],
+                            rec["title"],
+                            "\n\n".join(t for t in (rec["solution"], rec["why"]) if t),
+                            json.dumps(rec["steps"], ensure_ascii=False),
+                            assessed_at,
+                        ),
+                    )
 
     # --------------------------------------------------------------------------
     # 7. RÉSUMÉ DE L'ÉVALUATION

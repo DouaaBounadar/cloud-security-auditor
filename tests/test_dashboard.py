@@ -1,11 +1,11 @@
-"""Tests locaux, sans profil AWS ni appel OpenAI."""
+"""Tests locaux, sans profil AWS ni appel Gemini."""
 import json
 from pathlib import Path
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from database import approve_baseline
+from database import approve_baseline, get_active_baseline
 from ui import service
 
 APP = Path(__file__).resolve().parents[1] / "app.py"
@@ -15,8 +15,7 @@ APP = Path(__file__).resolve().parents[1] / "app.py"
 def local(tmp_path, monkeypatch):
     path = tmp_path / "isolated.db"
     monkeypatch.setenv("DATABASE_PATH", str(path))
-    monkeypatch.setenv("OPENAI_API_KEY", "")
-    monkeypatch.setenv("OPEN_IA_KEY", "")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     return path
 
 
@@ -26,27 +25,25 @@ def launch():
     return app
 
 
-def test_demos_and_filters(local):
+def button(app, label):
+    return next(b for b in app.button if b.label.startswith(label))
+
+
+def test_offline_demo(local):
     app = launch()
-    assert len(app.expander) == 5
-    assert app.session_state.report[1]["agent4"]["summary"]["total_alerts"] == 7
-    app.text_input[0].set_value("kms").run()
-    assert len(app.expander) == 1
-    app.text_input[0].set_value("").run()
-    app.selectbox[0].select("3 cas · IAM").run()
-    app.button[0].click().run()
+    assert "report" not in app.session_state
+    button(app, "Lancer la démonstration").click().run()
     assert not app.exception and not app.error
-    assert len(app.expander) == 3
-    assert app.session_state.report[1]["agent4"]["summary"]["total_alerts"] == 6
+    assert app.session_state.report[1]["agent4"]["summary"]["total_alerts"] == 7
+    assert not any(b.label.startswith("Approuver") for b in app.button)
     assert not local.exists()
 
 
 def test_no_scan_on_navigation(local):
     app = launch()
-    app.radio[0].set_value("Historique").run()
-    assert app.info and not app.exception
-    app.radio[0].set_value("Audit AWS").run()
-    assert app.button[0].disabled
+    assert button(app, "Lancer l’audit AWS").disabled
+    targeted = next(c for c in app.checkbox if "ciblée" in c.label)
+    assert targeted.value is False
     assert not local.exists()
 
 
@@ -58,7 +55,7 @@ def test_examples_no_imputed_values(local):
     assert entries[-1].get("score") is None
 
 
-def test_pipeline_archive_and_replay(local):
+def test_pipeline_archive_and_baseline(local):
     def collect(**kwargs):
         return {"scan_metadata":{"status":"COMPLETED","regions":[]},
                 "service_statuses":{"s3":{"status":"COMPLETED","operations":[]}},
@@ -83,15 +80,17 @@ def test_pipeline_archive_and_replay(local):
     before = local.read_bytes()
     row = service.runs()[0]
     archive = service.history(row)
-    assert "agent4" not in archive
+    assert archive["agent4"] == result["agent4"]
+    assert result["agent2"]["drift_analysis"]["drifts"][0]["service"] == "s3"
+    assert archive["agent2"]["drift_analysis"]["drifts"][0]["service"] == "s3"
     assert archive["agent1"] == result["agent1"]
     app = launch()
-    app.radio[0].set_value("Historique").run()
-    app.button[0].click().run()
+    button(app, "Charger ce scan").click().run()
     assert not app.exception and not app.error
     assert app.session_state.report[1]["run_id"] == row["id"]
     assert before == local.read_bytes()
-    app.button[1].click().run()
-    assert not app.error and not app.exception
-    assert app.session_state.report[1]["agent4"]["summary"]["total_assessments"] == 2
-    assert before == local.read_bytes()
+    button(app, "Approuver").click().run()
+    assert not app.error and not app.exception and app.success
+    baseline = get_active_baseline()
+    assert baseline["snapshot_id"] == row["snapshot_id"]
+    assert baseline["approved_by"] == "streamlit_user"

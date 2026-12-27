@@ -53,9 +53,14 @@ def history(row):
             rec["remediation_steps"] = json.loads(raw_steps) if raw_steps else []
         except (json.JSONDecodeError, TypeError, ValueError):
             rec["remediation_steps"] = []
-    return {"run_id": rid, "snapshot_id": row["snapshot_id"],
-            "agent1": json.loads(snap["payload_json"]), "agent2": a2,
-            "agent3": {"assessments": scores}, "recommendations": recs, "archive": row}
+    report = {"run_id": rid, "snapshot_id": row["snapshot_id"],
+              "agent1": json.loads(snap["payload_json"]), "agent2": a2,
+              "agent3": {"assessments": scores}, "recommendations": recs, "archive": row}
+    # Table absente des bases antérieures : lecture seule, donc aucune migration ici.
+    if read_rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent4_reports'"):
+        for saved in read_rows("SELECT payload_json FROM agent4_reports WHERE run_id=?", (rid,)):
+            report["agent4"] = json.loads(saved["payload_json"])
+    return report
 
 
 def replay(row, persist, **options):

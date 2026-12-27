@@ -10,6 +10,7 @@ from pathlib import Path
 import json
 import unittest
 from typing import Any, Dict, List
+from unittest.mock import patch
 import os
 from dotenv import load_dotenv
 
@@ -1371,7 +1372,7 @@ class TestAgent4RagVerifier(unittest.TestCase):
 
         verifier = build_openai_rag_verifier(
             api_key="sk-test-local-only",
-            model=os.getenv("GEMINI_MODEL"),,
+            model="gemini-2.5-flash",
             load_env=False,
             http_post=_fake_post,
         )
@@ -1392,19 +1393,26 @@ class TestAgent4RagVerifier(unittest.TestCase):
         self.assertEqual(result["verdict"], VERDICT_REFUTED)
         self.assertEqual(result["sources_used"][0]["doc_id"], "aws-s3-pab-001")
         self.assertEqual(captured["headers"]["Authorization"], "Bearer sk-test-local-only")
-        self.assertEqual(captured["body"]["model"], "gpt-4o")
+        self.assertEqual(
+            captured["url"],
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+        self.assertEqual(captured["body"]["model"], "gemini-2.5-flash")
         self.assertEqual(captured["body"]["response_format"], {"type": "json_object"})
 
     def test_25_openai_rag_verifier_missing_key_and_http_error_fallback(self) -> None:
         """Étape 5.3 (OpenAI) : clé absente -> None ; erreur HTTP -> repli prudent en INCONCLUSIVE."""
         self.assertIsNone(build_openai_rag_verifier(api_key="", load_env=False))
+        with patch.dict(os.environ):
+            os.environ.pop("GEMINI_API_KEY", None)
+            self.assertIsNone(build_openai_rag_verifier(load_env=False))
 
         def _failing_post(*_args: Any, **_kwargs: Any) -> Any:
             raise TimeoutError("Simulated HTTP timeout")
 
         failing_verifier = build_openai_rag_verifier(
             api_key="sk-test-local-only",
-            model=os.getenv("GEMINI_MODEL"),,
+            model="gemini-2.5-flash",
             load_env=False,
             http_post=_failing_post,
         )
