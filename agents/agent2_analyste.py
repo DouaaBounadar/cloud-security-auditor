@@ -41,6 +41,49 @@ VOLATILE_PROPERTY_KEYS = frozenset(
 )
 
 
+# Propriétés IAM détaillées : une clé absente signifie « jamais observée »
+# (ancien snapshot ou collecte désactivée). Une valeur [] ou null est observée.
+IAM_OBSERVABLE_KEYS = frozenset(
+    {
+        "AttachedPolicies",
+        "InlinePolicies",
+        "PermissionsBoundary",
+        "GroupNames",
+        "MFADevices",
+        "AccessKeys",
+        "PolicyDocument",
+    }
+)
+
+# Lectures de détail : leur échec ne remet pas en cause les listes d'entités.
+IAM_DETAIL_OPERATIONS = frozenset(
+    {
+        "get_account_authorization_details",
+        "get_policy",
+        "get_policy_version",
+        "list_mfa_devices",
+        "list_access_keys",
+        "get_access_key_last_used",
+    }
+)
+
+
+def _is_aws_managed_policy(resource: dict[str, Any]) -> bool:
+    return (
+        resource.get("service") == "iam"
+        and resource.get("resource_type") == "AWS::IAM::ManagedPolicy"
+        and ":iam::aws:policy/" in str(resource.get("resource_id"))
+    )
+
+
+def _observed_attachments(resources: list[dict[str, Any]]) -> bool:
+    """Vrai si le snapshot a lu les rattachements de politiques IAM."""
+    return any(
+        r.get("service") == "iam" and isinstance((r.get("properties") or {}).get("AttachedPolicies"), list)
+        for r in resources
+    )
+
+
 def _resource_key(resource: dict[str, Any]) -> tuple[str, str, str, str]:
     """Clé stable pour comparer une ressource entre deux snapshots."""
     return (
@@ -111,13 +154,15 @@ def _was_collected(resource: dict[str, Any], scope: dict[str, Any]) -> bool:
     record = scope["services"].get(service)
     if not isinstance(record, dict):
         return False
+    ignored = IAM_DETAIL_OPERATIONS if service == "iam" else frozenset()
     if any(
         err.get("service") == service
+        and err.get("operation") not in ignored
         and (not regional or err.get("region") in (None, region))
         for err in scope["errors"]
     ):
         return False
-    operations = record.get("operations") or []
+    operations = [op for op in record.get("operations") or [] if op.get("operation") not in ignored]
     if operations:
         relevant = [op for op in operations if not regional or op.get("region") == region]
         return bool(relevant) and all(op.get("status") == "COMPLETED" for op in relevant)
@@ -127,8 +172,15 @@ def _was_collected(resource: dict[str, Any], scope: dict[str, Any]) -> bool:
 def _diff_properties(
     baseline_props: dict[str, Any],
     current_props: dict[str, Any],
+    *,
+    optional_keys: frozenset[str] = frozenset(),
+    not_evaluated: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Calcule les différences clé par clé entre deux dictionnaires de propriétés."""
+    """Calcule les différences clé par clé entre deux dictionnaires de propriétés.
+
+    Une clé de ``optional_keys`` absente d'un côté, ou une valeur UNAVAILABLE,
+    n'est pas comparée ; son nom est ajouté à ``not_evaluated``.
+    """
     changes: dict[str, dict[str, Any]] = {}
     # Ressource décrite partiellement : ne comparer que les clés connues des deux côtés.
     partial = _is_unavailable(baseline_props) or _is_unavailable(current_props)
@@ -138,11 +190,12 @@ def _diff_properties(
     for key in all_keys:
         if key == "_collection_status":
             continue
-        if partial and (key not in baseline_props or key not in current_props):
-            continue
+        absent = key not in baseline_props or key not in current_props
         old_val = baseline_props.get(key)
         new_val = current_props.get(key)
-        if _is_unavailable(old_val) or _is_unavailable(new_val):
+        if (absent and (partial or key in optional_keys)) or _is_unavailable(old_val) or _is_unavailable(new_val):
+            if not_evaluated is not None:
+                not_evaluated.append(key)
             continue
         if old_val != new_val:
             changes[key] = {"before": old_val, "after": new_val}
@@ -180,6 +233,11 @@ def detect_drift(
     curr_map = _align_unknown_regions(curr_map, base_map)
     scope = _load_collection_scope(snapshot_id, db_path)
     removals_not_evaluated = 0
+    skipped_properties: list[str] = []
+    skipped_resources = 0
+    # Une politique AWS n'est « ajoutée » ou « supprimée » que si les deux snapshots
+    # ont lu les rattachements.
+    attachments_compared = _observed_attachments(baseline_resources) and _observed_attachments(current_resources)
 
     detected_at = _utc_now()
     drifts: list[dict[str, Any]] = []
@@ -187,6 +245,9 @@ def detect_drift(
     # Ressources ajoutées
     for key in sorted(set(curr_map.keys()) - set(base_map.keys())):
         curr = curr_map[key]
+        if _is_aws_managed_policy(curr) and not attachments_compared:
+            skipped_resources += 1
+            continue
         drifts.append(
             {
                 "run_id": run_id,
@@ -205,6 +266,9 @@ def detect_drift(
     # Ressources supprimées
     for key in sorted(set(base_map.keys()) - set(curr_map.keys())):
         base = base_map[key]
+        if _is_aws_managed_policy(base) and not attachments_compared:
+            skipped_resources += 1
+            continue
         if not _was_collected(base, scope):
             removals_not_evaluated += 1
             continue
@@ -230,6 +294,8 @@ def detect_drift(
         prop_diff = _diff_properties(
             base.get("properties", {}),
             curr.get("properties", {}),
+            optional_keys=IAM_OBSERVABLE_KEYS if curr.get("service") == "iam" else frozenset(),
+            not_evaluated=skipped_properties,
         )
         if prop_diff:
             drifts.append(
@@ -250,7 +316,7 @@ def detect_drift(
     if save_to_db and drifts:
         with get_connection(db_path) as conn:
             for item in drifts:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO drifts (
                         run_id, baseline_id, snapshot_id, resource_id,
@@ -270,6 +336,7 @@ def detect_drift(
                         item["detected_at"],
                     ),
                 )
+                item["id"] = cursor.lastrowid
 
     summary = {
         "added": sum(1 for d in drifts if d["change_type"] == "ADDED"),
@@ -286,11 +353,20 @@ def detect_drift(
         "drifts": drifts,
         "summary": summary,
     }
+    messages = []
     if removals_not_evaluated:
-        result["message"] = (
+        messages.append(
             f"{removals_not_evaluated} ressource(s) de la référence absente(s) de ce scan, non signalée(s) "
             "comme supprimée(s) : service ou région non collecté avec succès."
         )
+    if skipped_properties or skipped_resources:
+        result["not_evaluated"] = {"properties": len(skipped_properties), "resources": skipped_resources}
+        messages.append(
+            f"Non évalué : {len(skipped_properties)} propriété(s) et {skipped_resources} politique(s) AWS, "
+            "faute d'observation dans la référence ou dans ce scan."
+        )
+    if messages:
+        result["message"] = " ".join(messages)
     return result
 
 
@@ -445,7 +521,7 @@ def import_prowler_findings(
     if save_to_db and normalized:
         with get_connection(db_path) as conn:
             for item in normalized:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO findings (
                         run_id, snapshot_id, rule_id, framework, severity,
@@ -465,6 +541,7 @@ def import_prowler_findings(
                         now,
                     ),
                 )
+                item["id"] = cursor.lastrowid
 
     fail_count = sum(1 for f in normalized if f["status_code"] == "FAIL")
     pass_count = sum(1 for f in normalized if f["status_code"] == "PASS")

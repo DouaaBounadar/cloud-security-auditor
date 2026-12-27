@@ -384,5 +384,124 @@ class TestAgent2Analyste(unittest.TestCase):
         self.assertEqual(changes["AccessKeys"]["after"], [{"Status": "Active"}])
 
 
+ADMIN_ARN = "arn:aws:iam::aws:policy/AdministratorAccess"
+UNAVAILABLE = {"_collection_status": "UNAVAILABLE"}
+
+
+def _iam_user(**properties) -> dict:
+    return {"resource_id": "AIDAUSER", "resource_type": "AWS::IAM::User", "service": "iam",
+            "region": None, "properties": {"UserName": "alice", **properties}}
+
+
+def _aws_policy() -> dict:
+    return {"resource_id": ADMIN_ARN, "arn": ADMIN_ARN, "resource_type": "AWS::IAM::ManagedPolicy",
+            "service": "iam", "region": None, "properties": {"PolicyName": "AdministratorAccess"}}
+
+
+class TestAgent2IamObservation(unittest.TestCase):
+    """Distingue une valeur observée, indisponible ou jamais observée."""
+
+    def _drift(self, before: list, after: list, *, errors: list | None = None, operations: list | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "iam.db"
+
+            def save(resources, scan_errors, scan_operations):
+                return save_cartography_result(
+                    {
+                        "scan_metadata": {"scan_id": "scan", "status": "COMPLETED"},
+                        "service_statuses": {"iam": {"status": "COMPLETED", "operations": scan_operations}},
+                        "resources": resources,
+                        "errors": scan_errors,
+                        "collection_summary": {},
+                    },
+                    db_path=db_path,
+                )
+
+            base = save(before, [], [])
+            approve_baseline(base["snapshot_id"], approved_by="tester", db_path=db_path)
+            current = save(after, errors or [], operations or [])
+            result = detect_drift(current["run_id"], current["snapshot_id"], db_path=db_path)
+            with contextlib.closing(get_connection(db_path)) as conn:
+                result["stored_ids"] = [r["id"] for r in conn.execute("SELECT id FROM drifts ORDER BY id")]
+            gc.collect()
+        return result
+
+    def _changed_keys(self, before: dict, after: dict) -> list:
+        result = self._drift([_iam_user(**before)], [_iam_user(**after)])
+        return sorted(key for drift in result["drifts"] for key in drift["diff"])
+
+    def test_key_absent_from_old_baseline_is_not_a_drift(self) -> None:
+        result = self._drift([_iam_user()], [_iam_user(MFADevices=[], PermissionsBoundary=None)])
+        self.assertEqual(result["drifts"], [])
+        self.assertEqual(result["not_evaluated"], {"properties": 2, "resources": 0})
+        self.assertIn("2 propriété(s)", result["message"])
+        # Sens inverse : collecte détaillée désactivée après la référence.
+        self.assertEqual(self._changed_keys({"MFADevices": []}, {}), [])
+
+    def test_observed_iam_changes_remain_detected(self) -> None:
+        self.assertEqual(self._changed_keys({"MFADevices": [{"Type": "virtual"}]}, {"MFADevices": []}), ["MFADevices"])
+        self.assertEqual(self._changed_keys({"AttachedPolicies": []}, {"AttachedPolicies": [ADMIN_ARN]}), ["AttachedPolicies"])
+        self.assertEqual(self._changed_keys({"PermissionsBoundary": ADMIN_ARN}, {"PermissionsBoundary": None}), ["PermissionsBoundary"])
+        self.assertEqual(
+            self._changed_keys({"AccessKeys": [{"Status": "Inactive"}]}, {"AccessKeys": [{"Status": "Active"}]}),
+            ["AccessKeys"],
+        )
+
+    def test_unavailable_value_is_ignored_and_reported(self) -> None:
+        for before, after in ((UNAVAILABLE, []), ([], UNAVAILABLE)):
+            result = self._drift([_iam_user(MFADevices=before)], [_iam_user(MFADevices=after)])
+            self.assertEqual(result["drifts"], [])
+            self.assertEqual(result["not_evaluated"], {"properties": 1, "resources": 0})
+
+    def test_absent_key_outside_iam_keeps_existing_behaviour(self) -> None:
+        bucket = {"resource_id": "b", "resource_type": "AWS::S3::Bucket", "service": "s3", "region": None}
+        result = self._drift([{**bucket, "properties": {}}], [{**bucket, "properties": {"AttachedPolicies": []}}])
+        self.assertEqual(result["summary"]["modified"], 1)
+
+    def test_aws_policy_is_not_added_or_removed_when_not_observed_on_both_sides(self) -> None:
+        old, new = [_iam_user()], [_iam_user(AttachedPolicies=[ADMIN_ARN]), _aws_policy()]
+        added = self._drift(old, new)
+        self.assertEqual(added["drifts"], [])
+        self.assertEqual(added["not_evaluated"]["resources"], 1)
+        removed = self._drift(new, old)
+        self.assertEqual(removed["drifts"], [])
+
+    def test_aws_policy_newly_attached_is_detected(self) -> None:
+        result = self._drift([_iam_user(AttachedPolicies=[])], [_iam_user(AttachedPolicies=[ADMIN_ARN]), _aws_policy()])
+        self.assertEqual(result["summary"], {"added": 1, "removed": 0, "modified": 1, "total": 2})
+        self.assertNotIn("not_evaluated", result)
+
+    def test_detail_errors_do_not_hide_a_removed_role(self) -> None:
+        role = {"resource_id": "AROAROLE", "resource_type": "AWS::IAM::Role", "service": "iam",
+                "region": None, "properties": {}}
+
+        def scan(failed: str):
+            return self._drift(
+                [role], [],
+                errors=[{"service": "iam", "operation": failed, "status": "DENIED"}],
+                operations=[{"operation": "list_roles", "status": "COMPLETED"},
+                            {"operation": failed, "status": "DENIED"}],
+            )
+
+        self.assertEqual(scan("list_mfa_devices")["summary"]["removed"], 1)
+        # Un échec sur une liste bloque toujours la suppression.
+        self.assertEqual(scan("list_users")["summary"]["removed"], 0)
+
+    def test_saved_drifts_and_findings_carry_their_database_id(self) -> None:
+        result = self._drift([_iam_user()], [_iam_user(Path="/x/")])
+        self.assertEqual([d["id"] for d in result["drifts"]], result["stored_ids"])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "f.db"
+            prowler = Path(tmp_dir) / "p.json"
+            prowler.write_text(json.dumps([_sample_ocsf_fail_record()]), encoding="utf-8")
+            ids = save_cartography_result({"scan_metadata": {"status": "COMPLETED"}}, db_path=db_path)
+            imported = import_prowler_findings(ids["run_id"], ids["snapshot_id"], prowler, db_path=db_path)
+            with contextlib.closing(get_connection(db_path)) as conn:
+                stored = [r["id"] for r in conn.execute("SELECT id FROM findings")]
+            self.assertEqual([f["id"] for f in imported["findings"]], stored)
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()
