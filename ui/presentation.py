@@ -307,6 +307,14 @@ def _extract_description(
     return "Aucune description détaillée n'a été fournie par les agents pour cet élément."
 
 
+def _iam_notes(iam_risk: Any) -> List[str]:
+    """Informations IAM utilisées et inconnues, pour le détail technique."""
+    if not isinstance(iam_risk, Mapping):
+        return []
+    return [f"IAM : {text}" for text in iam_risk.get("reasons") or []] + [
+        f"IAM inconnu : {text}" for text in iam_risk.get("unknown") or []]
+
+
 def _build_conclusion(check: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Détermine prudemment ce que l'audit permet réellement de conclure."""
     if not isinstance(check, Mapping) or not check:
@@ -399,7 +407,7 @@ def _build_conclusion(check: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if assessment_status == "VALIDATED" and not alerts:
         return {
             "status_code": "VALIDATED",
-            "label": "Évaluation validée par l'Agent 4",
+            "label": "Aucune anomalie détectée par l'Agent 4",
             "badge_class": "verdict-validated",
             "is_confirmed": True,
             "summary": (
@@ -411,7 +419,7 @@ def _build_conclusion(check: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if assessment_status == "VALIDATED":
         return {
             "status_code": "VALIDATED",
-            "label": "Évaluation validée (vérification documentaire cohérente)",
+            "label": "Aucune anomalie restante (vérification documentaire cohérente)",
             "badge_class": "verdict-validated",
             "is_confirmed": True,
             "summary": (
@@ -757,9 +765,10 @@ def build_problem_view(
             "r_value": factors.get("R"),
             "formula": _clean_text(factors.get("formula")),
             "justification": _clean_text(item.get("justification")),
-            "validation_notes": _unique_texts(factors.get("validation_notes") or [])
-            if isinstance(factors.get("validation_notes"), list)
-            else [],
+            "validation_notes": _unique_texts(
+                (factors["validation_notes"] if isinstance(factors.get("validation_notes"), list) else [])
+                + _iam_notes(factors.get("iam_risk"))
+            ),
             "contradictions": _unique_texts(factors.get("contradictions") or [])
             if isinstance(factors.get("contradictions"), list)
             else [],
@@ -950,7 +959,7 @@ def build_audit_overview(
         if verification_counts["needs_verification"]:
             attention_parts.append(f"{verification_counts['needs_verification']} nécessitant une vérification")
         if verification_counts["confirmed"]:
-            attention_parts.append(f"{verification_counts['confirmed']} évaluation(s) validée(s)")
+            attention_parts.append(f"{verification_counts['confirmed']} évaluation(s) sans anomalie détectée")
         if attention_parts:
             bullets.append("État de vérification : " + ", ".join(attention_parts) + ".")
 
@@ -997,7 +1006,7 @@ def build_audit_overview(
         ],
         "by_service": sorted(service_counts.items(), key=lambda kv: (-kv[1], kv[0])),
         "by_verification": [
-            ("Évaluation validée", verification_counts["confirmed"]),
+            ("Sans anomalie détectée", verification_counts["confirmed"]),
             ("À vérifier / en attente", verification_counts["needs_verification"]),
             ("Non concluante", verification_counts["inconclusive"]),
             ("Non vérifiée", verification_counts["unverified"]),
@@ -1030,3 +1039,13 @@ def build_audit_overview(
         },
         "priority_problems": priority_problems,
     }
+
+
+if __name__ == "__main__":
+    # Lancé seul avec Streamlit, ce module n'afficherait qu'une page blanche.
+    import streamlit as st
+
+    st.warning(
+        "Ce fichier contient des fonctions internes et n'est pas une page. "
+        "Lancez plutôt : streamlit run app.py"
+    )

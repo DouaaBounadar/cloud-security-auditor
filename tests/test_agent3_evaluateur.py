@@ -1027,12 +1027,13 @@ class TestAgent3UnreadIamDetection(unittest.TestCase):
         bucket = {"service": "s3", "resource_type": "AWS::S3::Bucket", "resource_id": "b",
                   "properties": {"versioning": "Enabled"}}
         record = {"status": "DENIED", "operations": [{"operation": "list_users", "status": "DENIED"}]}
-        self.assertIs(agent3._mask_unverified(bucket, record), bucket)
-        self.assertIsNone(agent3._unverified_note(bucket, {}, record))
+        services = {"iam": record}
+        self.assertIs(agent3._mask_unverified(bucket, services), bucket)
+        self.assertEqual(agent3._unverified_parts(bucket, {}, services), [])
 
     def test_masking_does_not_alter_the_original(self) -> None:
         record = {"status": "DENIED", "operations": [{"operation": "list_users", "status": "DENIED"}]}
-        masked = agent3._mask_unverified(self.USER, record)
+        masked = agent3._mask_unverified(self.USER, {"iam": record})
         self.assertEqual(masked["properties"], {"_collection_status": "UNAVAILABLE"})
         self.assertEqual(self.USER["properties"], {"UserName": "a"})
 

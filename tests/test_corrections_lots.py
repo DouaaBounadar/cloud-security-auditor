@@ -197,7 +197,9 @@ def test_targeted_scan_is_merged_into_existing_run(db):
     for _ in range(2):  # idempotent
         merged = merge_targeted_cartography_into_run(**ids, targeted_scan=targeted, db_path=db)
     stored = {r["resource_id"]: r["properties"] for r in get_snapshot_resources(ids["snapshot_id"], db)}
-    assert stored == {"a": {"enc": "kms", "new": 2}, "b": {}}
+    # "enc" est repris de l'ancien passage : il est conservé mais signalé comme non revérifié.
+    stale = "PARTIAL: non vérifié pendant ce scan : enc"
+    assert stored == {"a": {"enc": "kms", "new": 2, "_collection_status": stale}, "b": {}}
     rows = service.runs()
     assert len(rows) == 1 and rows[0]["status"] == "PARTIAL"
     payload = service.history(rows[0])["agent1"]
@@ -268,7 +270,9 @@ def test_regions_and_recommendations_are_persisted(db, monkeypatch):
     ("c'est true partout", False),
     ("event.details.public=True", True),
     ("event.status_code=FAIL", True),
-    ("la ressource my-bucket est ouverte", True),
+    # Une phrase qui cite une valeur n'est pas une preuve : seule la valeur exacte l'est.
+    ("la ressource my-bucket est ouverte", False),
+    ("my-bucket", True),
 ])
 def test_generic_literals_are_not_evidence(evidence, expected):
     catalog = ["event.status_code=FAIL", "FAIL", "event.details.public=True", "true", "my-bucket"]

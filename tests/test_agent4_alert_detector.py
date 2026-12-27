@@ -835,7 +835,6 @@ class TestAgent4AlertDetector(unittest.TestCase):
             validation_notes=[
                 real_g_floor_msg,
                 real_rounding_msg,
-                real_fallback_msg,
                 real_invalid_msg,
             ],
             factors_contradictions=[real_g_floor_msg],
@@ -846,6 +845,12 @@ class TestAgent4AlertDetector(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["alerts"], [])
         self.assertEqual(results[0]["assessment_status"], ASSESSMENT_STATUS_VALIDATED)
+
+        # Une preuve introuvable n'est pas un simple ajustement : elle bloque la validation.
+        rejected = _make_base_assessment(target_ref="finding:191", validation_notes=[real_fallback_msg])
+        (result,) = detect_alerts(_make_agent3_payload([rejected]))
+        self.assertEqual(result["assessment_status"], "INCONCLUSIVE")
+        self.assertTrue(result["requires_human_review"])
 
     def test_20_factors_missing_data_and_drift_assessments_are_handled(self) -> None:
         """Étape 1 : Lecture de factors['missing_data'] d'Agent 3 et support complet des évaluations DRIFT."""
@@ -1013,7 +1018,7 @@ class TestAgent4AlertDetector(unittest.TestCase):
         # Sous-cas A : Finding Prowler FAIL normal avec control_context cohérent -> AUCUNE alerte CONTROL_MISINTERPRETATION
         normal_fail = _make_base_assessment(
             target_ref="finding:230",
-            resource_id="arn:aws:iam:eu-west-3:651616155755:password-policy",
+            resource_id="arn:aws:iam:eu-west-3:123456789012:password-policy",
             rule_id="iam_password_policy_expires_passwords_within_90_days_or_less",
         )
         normal_fail["factors"]["control_context"] = {

@@ -80,7 +80,7 @@
   },
   {
     "target_ref": "finding:17",
-    "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+    "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
     "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less",
     "assessment_status": "INCONCLUSIVE",
     "requires_human_review": true,
@@ -89,9 +89,9 @@
         "alert_id": "alert_finding_17_insufficient_information_b50a15d8212a",
         "alert_type": "INSUFFICIENT_INFORMATION",
         "target_ref": "finding:17",
-        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
         "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less",
-        "description": "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'.",
+        "description": "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'.",
         "evidence_to_verify": [],
         "missing_information": [
           "PasswordPolicy"
@@ -109,7 +109,7 @@
   },
   {
     "target_ref": "finding:18",
-    "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+    "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
     "rule_id": "iam_password_policy_lowercase",
     "assessment_status": "INCONCLUSIVE",
     "requires_human_review": true,
@@ -118,7 +118,7 @@
         "alert_id": "alert_finding_18_unsupported_evidence_13ecb11735d2",
         "alert_type": "UNSUPPORTED_EVIDENCE",
         "target_ref": "finding:18",
-        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
         "rule_id": "iam_password_policy_lowercase",
         "description": "Certaines preuves de G ne sont pas retrouvées dans le contexte.",
         "evidence_to_verify": [
@@ -133,7 +133,7 @@
         ],
         "evidence_context": {
           "target_ref": "finding:18",
-          "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+          "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
           "rule_id": "iam_password_policy_lowercase",
           "axes_concerned": [
             "G"
@@ -151,9 +151,9 @@
         "alert_id": "alert_finding_18_insufficient_information_6eef4481ebee",
         "alert_type": "INSUFFICIENT_INFORMATION",
         "target_ref": "finding:18",
-        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
         "rule_id": "iam_password_policy_lowercase",
-        "description": "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'.",
+        "description": "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile. ; Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'.",
         "evidence_to_verify": [],
         "missing_information": [
           "PasswordPolicy"

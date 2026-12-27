@@ -14,12 +14,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 from agents.agent1_cartographe import run_cartography
-from agents.agent2_analyste import run_analysis
+from agents.agent2_analyste import detect_drift, run_analysis
 from agents.agent3_evaluateur import evaluate_run_risks
 from agents.agent4_orchestrator import DEFAULT_KB_DIRECTORY, run_agent4_verification
 from agents.agent4_rag_verifier import KnowledgeBase, LLMVerifierCallback
 from database import (
+    get_connection,
     init_db,
+    save_agent2_status,
     merge_targeted_cartography_into_run,
     save_agent4_result,
     save_cartography_result,
@@ -66,6 +68,22 @@ def _build_global_summary(
         "assessments_evaluated": assessments_count,
         "agent4": a4_summary,
     }
+
+
+def _refresh_drifts(
+    run_id: int, snapshot_id: int, baseline_name: str, db_path: Union[str, Path, None]
+) -> Dict[str, Any]:
+    """Recalcule les dérives non approuvées ; les anciennes ne sont retirées qu'après succès."""
+    with get_connection(db_path) as conn:
+        old = [row[0] for row in conn.execute(
+            "SELECT id FROM drifts WHERE run_id = ? AND is_approved = 0", (run_id,))]
+    result = detect_drift(
+        run_id=run_id, snapshot_id=snapshot_id, baseline_name=baseline_name,
+        save_to_db=True, db_path=db_path,
+    )
+    with get_connection(db_path) as conn:
+        conn.executemany("DELETE FROM drifts WHERE id = ?", [(i,) for i in old])
+    return result
 
 
 def run_full_audit(
@@ -116,6 +134,8 @@ def run_full_audit(
         save_to_db=save_to_db,
         db_path=db_path,
     )
+    if save_to_db:
+        save_agent2_status(run_id, agent2_result, db_path=db_path)
 
     # 3. Agent 3 : Évaluation des risques G/E/I
     agent3_result = evaluation_fn(
@@ -141,6 +161,11 @@ def run_full_audit(
             # Fusion dans le run courant : c'est lui qu'Agent 3 réévalue ensuite.
             merged = dict(merge_targeted_fn(run_id, snapshot_id, targeted_scan, db_path=db_path))
             agent1_result = merged.pop("payload", agent1_result)
+            # Les dérives calculées avant la collecte ne décrivent plus le run fusionné.
+            if save_to_db and merge_targeted_fn is merge_targeted_cartography_into_run:
+                agent2_result["drift_analysis"] = _refresh_drifts(
+                    run_id, snapshot_id, baseline_name, db_path)
+                save_agent2_status(run_id, agent2_result, db_path=db_path)
             return {
                 "status": targeted_scan.get("scan_metadata", {}).get("status", "ERROR"),
                 "persisted": merged,

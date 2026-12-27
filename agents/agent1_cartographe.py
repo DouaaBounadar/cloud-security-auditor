@@ -19,6 +19,9 @@ import boto3
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 
+from collection_status import UNAVAILABLE_PROPERTY, unverified_property_names
+from collection_status import mark_unverified as _mark_unverified
+
 LOGGER = logging.getLogger(__name__)
 
 SERVICE_NAMES = ("iam", "s3", "ec2", "kms", "logs", "lambda", "cloudtrail")
@@ -31,8 +34,6 @@ ACCESS_DENIED_CODES = {
 	"UnauthorizedException",
 	"UnauthorizedOperation",
 }
-# Marque une propriété dont la collecte a échoué (à distinguer d'une configuration absente).
-UNAVAILABLE_PROPERTY = {"_collection_status": "UNAVAILABLE"}
 # États stables de get_trail_status, sans horodatage de livraison ni ResponseMetadata.
 STABLE_TRAIL_STATUS_KEYS = (
 	"IsLogging",
@@ -591,31 +592,6 @@ def _user_credentials(context: _ScanContext, client: Any, user_name: str | None)
 		if succeeded:
 			context.set_operation_count("iam", operation, len(rows))
 	return properties
-
-
-def _mark_unverified(properties: dict[str, Any]) -> None:
-	"""Signale les propriétés non lues pendant ce scan.
-
-	La fusion d'une relance conserve leurs anciennes valeurs : sans cette marque, elles
-	paraîtraient fraîchement vérifiées. Agent 2 ne compare pas ``_collection_status``.
-	"""
-	unread = sorted(
-		key for key, value in properties.items()
-		if isinstance(value, dict) and value.get("_collection_status") == "UNAVAILABLE"
-	)
-	if unread:
-		properties["_collection_status"] = _UNVERIFIED_PREFIX + ", ".join(unread)
-
-
-_UNVERIFIED_PREFIX = "PARTIAL: non vérifié pendant ce scan : "
-
-
-def unverified_property_names(properties: Any) -> list[str]:
-	"""Propriétés marquées non vérifiées : leur valeur peut dater d'un passage précédent."""
-	status = properties.get("_collection_status") if isinstance(properties, dict) else None
-	if not isinstance(status, str) or not status.startswith(_UNVERIFIED_PREFIX):
-		return []
-	return status[len(_UNVERIFIED_PREFIX):].split(", ")
 
 
 def _collect_iam_resources(context: _ScanContext) -> None:

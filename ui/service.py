@@ -13,7 +13,7 @@ from ui.examples import SAMPLE_RUN1_PATH, _build_showcase_payload
 def demo(extended=True, external=False):
     payload = (_build_showcase_payload() if extended else
                json.loads(SAMPLE_RUN1_PATH.read_text(encoding="utf8")))
-    return {"agent3": payload,
+    return {"is_demo": True, "agent3": payload,
             "agent4": run_agent4_verification(payload, use_openai=external)}
 
 
@@ -33,6 +33,18 @@ def runs():
                        ORDER BY r.id DESC""")
 
 
+def baseline_warnings(snapshot_id):
+    """Raisons de ne pas prendre cet instantané pour référence sans confirmation."""
+    warnings = []
+    for row in read_rows("""SELECT r.status, s.is_simulated FROM collection_runs r
+                         JOIN snapshots s ON s.run_id=r.id WHERE s.id=?""", (snapshot_id,)):
+        if row["status"] != "COMPLETED":
+            warnings.append(f"la collecte est {row['status']}, des ressources peuvent manquer.")
+        if row["is_simulated"]:
+            warnings.append("il provient d’une simulation.")
+    return warnings
+
+
 def history(row):
     rid = row["id"]
     snap = read_rows("SELECT payload_json FROM snapshots WHERE id=?", (row["snapshot_id"],))[0]
@@ -40,12 +52,15 @@ def history(row):
     for item in scores:
         item["factors"] = json.loads(item.pop("factors_json"))
     a2 = {}
+    run_row = read_rows("SELECT summary_json FROM collection_runs WHERE id=?", (rid,))
+    saved_status = json.loads(run_row[0]["summary_json"] or "{}").get("agent2", {}) if run_row else {}
     for section, table, field in [("drift_analysis", "drifts", "diff"),
                                   ("security_analysis", "findings", "details")]:
         items = read_rows(f"SELECT * FROM {table} WHERE run_id=?", (rid,))
         for item in items:
             item[field] = json.loads(item.pop(field + "_json"))
-        a2[section] = {table: items, "status": "Archives · statut non conservé"}
+        a2[section] = {table: items, "status": "Archives · statut non conservé",
+                       **saved_status.get(section, {})}
     recs = read_rows("SELECT * FROM recommendations WHERE run_id=?", (rid,))
     for rec in recs:
         raw_steps = rec.pop("remediation_steps_json", "[]")

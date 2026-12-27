@@ -11,12 +11,22 @@ from dotenv import load_dotenv
 
 from agents.agent1_cartographe import SERVICE_NAMES
 from database import approve_baseline
-from ui import service
+from ui import home, service
+from ui.simplified import render_simplified
 from ui.views import render
 
 
 # Charger les variables du fichier .env
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+
+
+MENU = ("Accueil", "Résultats", "Historique", "Mode expert")
+
+# Réglages à conserver quand on change de page. Les cases d'autorisation d'audit
+# n'en font pas partie : elles doivent être recochées.
+KEPT_SETTINGS = ("opt_a3", "opt_a4", "opt_services", "opt_regions", "opt_file",
+                 "opt_baseline", "opt_targeted", "home_regions", "home_services",
+                 "home_prowler", "home_baseline", "home_targeted", "home_gemini")
 
 
 def execute(name, action, **kwargs):
@@ -49,12 +59,14 @@ def options():
 
     a3 = st.toggle(
         "Proposer les notes avec Gemini",
-        disabled=not key
+        disabled=not key,
+        key="opt_a3"
     )
 
     a4 = st.toggle(
         "Vérifier avec Gemini",
-        disabled=not key
+        disabled=not key,
+        key="opt_a4"
     )
 
     st.caption(
@@ -72,27 +84,28 @@ def options():
     services = st.multiselect(
         "Services AWS",
         SERVICE_NAMES,
-        default=list(SERVICE_NAMES)
+        key="opt_services"
     )
 
     regions = st.text_input(
         "Régions séparées par des virgules",
-        "eu-west-3"
+        key="opt_regions"
     )
 
     file = st.text_input(
         "Export Prowler local (facultatif)",
         placeholder="data/prowler.ocsf.json",
+        key="opt_file",
     ).strip()
 
     baseline = st.text_input(
         "Référence approuvée",
-        "default"
+        key="opt_baseline"
     ).strip()
 
     targeted = st.checkbox(
         "Autoriser une collecte complémentaire ciblée (lecture seule)",
-        value=False,
+        key="opt_targeted",
         help="Si l’Agent 4 signale des données manquantes, une seule nouvelle "
              "lecture AWS est lancée sur les services concernés.",
     )
@@ -153,7 +166,13 @@ def baseline_approval(name):
 
     st.divider()
     st.caption(f"Rapport affiché : instantané #{snapshot_id}")
-    if st.button(f"Approuver comme référence « {name} »", width="stretch"):
+    warnings = service.baseline_warnings(snapshot_id)
+    accepted = True
+    if warnings:
+        st.warning("Référence peu fiable : " + " ".join(warnings))
+        accepted = st.checkbox(
+            "Approuver malgré tout cet instantané", key=f"accept_baseline_{snapshot_id}")
+    if st.button(f"Approuver comme référence « {name} »", width="stretch", disabled=not accepted):
         approve_baseline(snapshot_id, approved_by="streamlit_user", name=name)
         st.success(f"Instantané #{snapshot_id} approuvé comme référence « {name} ».")
 
@@ -174,6 +193,28 @@ def main():
     )
 
     st.html(Path(__file__).parent / "ui/style.css")
+
+    st.session_state.setdefault("opt_services", list(SERVICE_NAMES))
+    st.session_state.setdefault("opt_regions", "eu-west-3")
+    st.session_state.setdefault("opt_baseline", "default")
+    for name in KEPT_SETTINGS:
+        if name in st.session_state:
+            st.session_state[name] = st.session_state[name]
+
+    page = st.sidebar.radio("Menu", MENU, key="menu")
+    if page != MENU[3]:
+        try:
+            if page == MENU[0]:
+                home.home()
+            elif page == MENU[2]:
+                home.history()
+            else:
+                opened = st.session_state.get("report")
+                render_simplified(opened[1] if opened else None)
+        except Exception as exc:
+            st.error("Cette page ne peut pas être affichée. Essayez le mode expert.")
+            st.caption(type(exc).__name__)
+        return
 
     try:
         with st.sidebar:

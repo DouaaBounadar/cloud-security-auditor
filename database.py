@@ -8,6 +8,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from collection_status import is_unavailable as _is_unavailable, mark_unverified
+
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=False)
 
 VALID_RUN_STATUSES = {"COMPLETED", "PARTIAL", "DENIED", "ERROR"}
@@ -331,10 +333,6 @@ def _resource_identity(resource: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
-def _is_unavailable(value: Any) -> bool:
-    return isinstance(value, dict) and value.get("_collection_status") == "UNAVAILABLE"
-
-
 def _merge_properties(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """Met à jour les propriétés sans remplacer une valeur connue par une collecte échouée."""
     if _is_unavailable(new):
@@ -347,6 +345,14 @@ def _merge_properties(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any
     for key, value in new.items():
         if _is_unavailable(value) and key in old:
             merged[key] = old[key]
+    # Toute valeur reprise de l'ancien passage est signalée comme non revérifiée.
+    stale = [
+        key for key, value in old.items()
+        if key != "_collection_status" and not _is_unavailable(value) and key in merged
+        and (_is_unavailable(new.get(key)) or (_is_unavailable(new) and key not in new))
+    ]
+    if stale:
+        mark_unverified(merged, stale)
     return merged
 
 
@@ -516,7 +522,7 @@ def merge_targeted_cartography_into_run(
         summary["resources_collected"] = len(stored)
         metadata.update({"region": region, "regions": regions, "status": status})
         payload["scan_metadata"] = metadata
-        payload["collection_summary"] = summary
+        payload["collection_summary"] = {k: v for k, v in summary.items() if k != "agent2"}
 
         conn.execute(
             """
@@ -563,6 +569,23 @@ def save_agent4_result(
             """,
             (run_id, json.dumps(agent4_result, ensure_ascii=False), _utc_now()),
         )
+
+
+def save_agent2_status(run_id: int, analysis: dict[str, Any], db_path: str | Path | None = None) -> None:
+    """Conserve le statut et le message des analyses d'Agent 2 (sans migration)."""
+    status = {
+        section: {k: v for k, v in (analysis.get(section) or {}).items() if k in ("status", "message")}
+        for section in ("drift_analysis", "security_analysis")
+    }
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT summary_json FROM collection_runs WHERE id = ?", (run_id,)).fetchone()
+        if row:
+            summary = json.loads(row["summary_json"] or "{}")
+            summary["agent2"] = status
+            conn.execute(
+                "UPDATE collection_runs SET summary_json = ? WHERE id = ?",
+                (json.dumps(summary, ensure_ascii=False), run_id),
+            )
 
 
 def approve_baseline(

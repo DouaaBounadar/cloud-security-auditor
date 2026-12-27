@@ -21,6 +21,7 @@ def local(tmp_path, monkeypatch):
 
 def launch():
     app = AppTest.from_file(str(APP), default_timeout=20).run()
+    app.sidebar.radio(key="menu").set_value("Mode expert").run()
     assert not app.exception and not app.error
     return app
 
@@ -89,6 +90,9 @@ def test_pipeline_archive_and_baseline(local):
     assert not app.exception and not app.error
     assert app.session_state.report[1]["run_id"] == row["id"]
     assert before == local.read_bytes()
+    # Instantané simulé : l'approbation demande une confirmation explicite.
+    assert button(app, "Approuver").disabled
+    next(c for c in app.checkbox if c.label.startswith("Approuver malgré")).check().run()
     button(app, "Approuver").click().run()
     assert not app.error and not app.exception and app.success
     baseline = get_active_baseline()

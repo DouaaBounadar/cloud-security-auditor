@@ -107,7 +107,7 @@
             "score": 3,
             "justification": "L'exposition est indéterminée car il n'y a pas de preuve directe de l'accès externe ou interne. L'absence de données Boto3 rend difficile l'évaluation de l'exposition réelle.",
             "evidences": [
-              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'."
             ]
           },
           "I": {
@@ -128,9 +128,9 @@
         "contradictions": [],
         "uncertainties": [
           "L'absence de données Boto3 empêche de confirmer l'exposition réelle de la politique de mot de passe.",
-          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'."
         ],
-        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
         "rule_id": "iam_password_policy_expires_passwords_within_90_days_or_less"
       },
       "justification": "G=3, E=3, I=3 => R=3.00/5 => Score=60.00/100 (HIGH). La politique de mot de passe IAM ne respecte pas les meilleures pratiques de sécurité en n'expirant pas les mots de passe dans les 90 jours, ce qui présente un risque modéré. L'exposition réelle est indéterminée en raison de l'absence de données Boto3."
@@ -139,7 +139,7 @@
       "target_type": "FINDING",
       "target_ref": "finding:18",
       "score": 52.0,
-      "level": "HIGH",
+      "level": "MEDIUM",
       "factors": {
         "mode": "hybrid_llm",
         "formula": "Score = ((0.4*G + 0.3*E + 0.3*I) / 5) * 100",
@@ -165,7 +165,7 @@
             "score": 3,
             "justification": "L'exposition réelle de cette faiblesse est indéterminée car il n'y a pas de données sur l'accès externe ou interne à cette politique de mot de passe. De plus, l'absence de ressource Boto3 correspondante rend difficile l'évaluation de l'exposition.",
             "evidences": [
-              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+              "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'."
             ]
           },
           "I": {
@@ -192,12 +192,12 @@
         "contradictions": [],
         "uncertainties": [
           "L'absence de ressource Boto3 rend l'évaluation de l'exposition difficile.",
-          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:651616155755:password-policy'."
+          "Aucune ressource Boto3 ne correspond à 'arn:aws:iam:eu-west-3:123456789012:password-policy'."
         ],
-        "resource_id": "arn:aws:iam:eu-west-3:651616155755:password-policy",
+        "resource_id": "arn:aws:iam:eu-west-3:123456789012:password-policy",
         "rule_id": "iam_password_policy_lowercase"
       },
-      "justification": "G=2, E=3, I=3 => R=2.60/5 => Score=52.00/100 (HIGH). La politique de mot de passe IAM ne requiert pas de lettre minuscule, ce qui est une faiblesse de sécurité de faible gravité. L'exposition est indéterminée en raison de l'absence de données sur l'accès à la politique. L'impact potentiel est modéré, car cela pourrait faciliter des accès non autorisés si combiné avec d'autres faiblesses."
+      "justification": "G=2, E=3, I=3 => R=2.60/5 => Score=52.00/100 (MEDIUM). La politique de mot de passe IAM ne requiert pas de lettre minuscule, ce qui est une faiblesse de sécurité de faible gravité. L'exposition est indéterminée en raison de l'absence de données sur l'accès à la politique. L'impact potentiel est modéré, car cela pourrait faciliter des accès non autorisés si combiné avec d'autres faiblesses."
     }
   ]
 }

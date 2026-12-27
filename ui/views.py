@@ -10,6 +10,7 @@ from html import escape
 
 import streamlit as st
 
+from agents.agent3_evaluateur import _score_to_level
 from ui.presentation import build_audit_overview
 from ui.service import read_rows
 
@@ -69,7 +70,7 @@ def _render_overview_tab(overview_data, source, data, items, checks):
     row2 = [
         ("Moyens", rc["MEDIUM"], "#5183d7"),
         ("Faibles", rc["LOW"], "#0b9985"),
-        ("Évaluations validées", vc["confirmed"], "#0b9985"),
+        ("Sans anomalie détectée", vc["confirmed"], "#0b9985"),
         ("À vérifier / non concluants", vc["needs_verification"] + vc["inconclusive"], "#e79033"),
     ]
     for kpi_row in (row1, row2):
@@ -139,7 +140,7 @@ def _render_overview_tab(overview_data, source, data, items, checks):
                 f'</div>'
                 f'<div class="priority-badges">'
                 f'<span class="risk-badge {escape(risk["css_class"])}">{escape(risk["label"])}</span>'
-                f'<span class="verdict-badge {escape(concl["badge_class"])}">{escape("Validée" if concl["is_confirmed"] else "À vérifier")}</span>'
+                f'<span class="verdict-badge {escape(concl["badge_class"])}">{escape("Sans anomalie" if concl["is_confirmed"] else "À vérifier")}</span>'
                 f'{llm_badge}'
                 f'</div>'
                 f'</div>'
@@ -222,7 +223,7 @@ def _render_problems_tab(overview_data):
             continue
 
         count += 1
-        status_short = "Validée" if concl["is_confirmed"] else "Non confirmée"
+        status_short = "Sans anomalie" if concl["is_confirmed"] else "Non confirmée"
         llm_short = "Solution LLM disponible" if llm_status == "AVAILABLE" else view["llm_recommendations"]["status_label"]
         with st.expander(
             f"{ident['title']}  ·  {ident['service']}  ·  {risk['label']}  ·  {status_short}",
@@ -645,6 +646,23 @@ def render(source, data, timestamp, elapsed):
         f'<div class="sub">{escape(source)} &nbsp; · &nbsp; {timestamp} &nbsp; · &nbsp; {elapsed:.2f} s</div>'
         f'</div>{MARK}</div>'
     )
+
+    if data.get("is_demo"):
+        st.warning(
+            "DÉMONSTRATION : données d’exemple et cas fictifs. "
+            "Aucun compte AWS n’est audité et ces résultats ne décrivent aucun environnement réel."
+        )
+
+    outdated = sum(
+        1 for item in items
+        if item.get("level") and item.get("score") is not None
+        and item["level"] != _score_to_level(item["score"])
+    )
+    if outdated:
+        st.warning(
+            f"{outdated} évaluation(s) enregistrée(s) avec les anciens seuils : le niveau affiché est "
+            "celui d’origine. Lancez un nouveau scan pour appliquer les seuils actuels."
+        )
 
     status = data.get("agent1", {}).get("scan_metadata", {}).get("status")
     if status and status != "COMPLETED":

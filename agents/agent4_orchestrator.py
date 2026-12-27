@@ -216,15 +216,20 @@ def run_agent4_verification(
             }
         )
 
-        # Réévaluation Agent 3 puis nouvelle passe Agent 4 (détection + RAG)
-        current_agent3 = reevaluation_runner(current_agent3, pass_results)
-        detected = detect_alerts(current_agent3)
-        verified = verify_agent4_alerts(
-            detected,
-            kb,
-            llm_verifier=resolved_llm,
-            top_k_per_claim=top_k_per_claim,
-        )
+        # Réévaluation Agent 3 puis nouvelle passe Agent 4 (détection + RAG).
+        # En cas d'échec, le résultat initial est conservé tel quel.
+        try:
+            reevaluated = reevaluation_runner(current_agent3, pass_results)
+            verified = verify_agent4_alerts(
+                detect_alerts(reevaluated),
+                kb,
+                llm_verifier=resolved_llm,
+                top_k_per_claim=top_k_per_claim,
+            )
+            current_agent3 = reevaluated
+        except Exception as exc:
+            stopped_reason = f"reevaluation_failed: {type(exc).__name__}"
+            break
 
     summary = _build_summary(
         assessments=verified,

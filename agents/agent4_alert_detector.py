@@ -25,6 +25,7 @@ nécessitant une vérification ultérieure, et de les router selon leur nature :
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -103,8 +104,12 @@ AGENT1_COLLECTOR_CAPABILITIES: Dict[str, Dict[str, Any]] = {
             "get_account_password_policy",
         ),
         "known_limitations": (
-            "list_policies utilise Scope='Local' dans Agent 1 : les politiques gérées par AWS "
-            "(ex. arn:aws:iam::aws:policy/AdministratorAccess) ne sont pas collectées.",
+            "Collecte par défaut : list_policies utilise Scope='Local', les politiques gérées par AWS "
+            "(ex. arn:aws:iam::aws:policy/AdministratorAccess) ne sont pas collectées, ni les politiques "
+            "inline, leurs documents, les appareils MFA ou les clés d'accès.",
+            "Avec IAM_DETAILED_COLLECTION=1 : politiques rattachées (dont gérées par AWS) et inline, "
+            "limites de permissions, groupes, MFADevices et AccessKeys (métadonnées, jamais le secret). "
+            "Le credential report n'est jamais collecté et les permissions effectives ne sont pas calculées.",
         ),
         "iam_permissions": (
             "iam:ListUsers",
@@ -628,6 +633,27 @@ _STATUS_DETAIL_VIOLATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 
+# Besoins que seule la collecte IAM détaillée (facultative) sait satisfaire.
+_IAM_DETAILED_NEEDS = (
+    (r"\b(?:virtual_)?mfa(?:\b|_)", "list_mfa_devices", "MFADevices"),
+    (r"\baccess_?keys?(?:\b|_)", "list_access_keys", "AccessKeys"),
+    (r"\binline[\s_]+polic|\bpolitiques?\s+inline\b", "get_account_authorization_details", "InlinePolicies"),
+    (r"\bget_policy_version\b|:iam::aws:policy/", "get_policy_version", "PolicyDocument"),
+)
+_IAM_PERMISSIONS = {
+    "list_users": "iam:ListUsers",
+    "list_mfa_devices": "iam:ListMFADevices",
+    "list_access_keys": "iam:ListAccessKeys",
+    "get_account_authorization_details": "iam:GetAccountAuthorizationDetails",
+    "get_policy_version": "iam:GetPolicyVersion",
+}
+
+
+def _iam_detailed_enabled() -> bool:
+    """Même interrupteur que l'Agent 1 (désactivé par défaut)."""
+    return os.getenv("IAM_DETAILED_COLLECTION", "").strip().lower() in {"1", "true", "yes"}
+
+
 def detect_alerts(agent3_result: Any) -> List[Dict[str, Any]]:
     """Détecte et route les alertes à partir du résultat de l'Agent 3.
 
@@ -728,6 +754,13 @@ def _analyze_single_assessment(
         )
     )
 
+    alerts.extend(_detect_rejected_evidence(target_ref, resource_id, rule_id, factors))
+    alerts.extend(
+        _detect_unverified_data(
+            target_ref, resource_id, rule_id, factors, merged_collection_ctx, bool(alerts)
+        )
+    )
+
     assessment_status, inconclusive_reasons, requires_human_review = (
         _compute_assessment_outcome(alerts)
     )
@@ -807,6 +840,116 @@ def _compute_assessment_outcome(
 # ---------------------------------------------------------------------------
 # Détecteurs par catégorie (A, B, C, D)
 # ---------------------------------------------------------------------------
+
+
+def _blocking_alert(
+    alert_type: str,
+    target_ref: Optional[str],
+    resource_id: Optional[str],
+    rule_id: Optional[str],
+    description: str,
+    missing: List[str],
+    status: str,
+    route: str,
+    action: str,
+) -> Dict[str, Any]:
+    """Alerte d'incertitude non levable automatiquement : elle interdit ``VALIDATED``."""
+    return {
+        "alert_id": _build_stable_alert_id(
+            target_ref=target_ref,
+            alert_type=alert_type,
+            discriminator=_normalize_for_hash(description),
+        ),
+        "alert_type": alert_type,
+        "target_ref": target_ref,
+        "resource_id": resource_id,
+        "rule_id": rule_id,
+        "description": description,
+        "evidence_to_verify": [],
+        "missing_information": missing,
+        "verification_route": route,
+        "alert_status": status,
+        "recommended_action": action,
+        "verification_required": False,
+        "human_review_required": status == ALERT_STATUS_HUMAN_REVIEW_REQUIRED,
+        "collection_request": None,
+        "inconclusive_reason": description,
+    }
+
+
+def _detect_rejected_evidence(
+    target_ref: Optional[str],
+    resource_id: Optional[str],
+    rule_id: Optional[str],
+    factors: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Note sans preuve ou contraire à une exposition confirmée : le RAG ne peut pas la lever."""
+    axes = {str(a) for a in factors.get("rejected_evidence_axes") or [] if str(a) in AXES_GEI}
+    for note in _normalize_text_list(factors.get("validation_notes")):
+        match = re.search(r"\bNote ([GEI]) remplacée par le fallback\b", note)
+        if match and "aucune preuve littérale vérifiable" in note:
+            axes.add(match.group(1))
+    mismatch = [
+        note for note in _normalize_text_list(factors.get("validation_notes"))
+        if note.startswith("Une exposition publique est confirmée localement")
+    ]
+    alerts = [_blocking_alert(
+        ALERT_CONTRADICTION, target_ref, resource_id, rule_id, note, [],
+        ALERT_STATUS_HUMAN_REVIEW_REQUIRED, ROUTE_HUMAN_REVIEW,
+        ACTION_MARK_INCONCLUSIVE_MANUAL_REVIEW,
+    ) for note in mismatch]
+    if not axes:
+        return alerts
+    return alerts + [_blocking_alert(
+        ALERT_UNSUPPORTED_EVIDENCE, target_ref, resource_id, rule_id,
+        f"Preuve requise non vérifiable pour {', '.join(sorted(axes))} : "
+        "la note proposée par le LLM a été remplacée par le calcul de secours.",
+        [], ALERT_STATUS_HUMAN_REVIEW_REQUIRED, ROUTE_HUMAN_REVIEW,
+        ACTION_MARK_INCONCLUSIVE_MANUAL_REVIEW,
+    )]
+
+
+def _detect_unverified_data(
+    target_ref: Optional[str],
+    resource_id: Optional[str],
+    rule_id: Optional[str],
+    factors: Dict[str, Any],
+    collection_ctx: Dict[str, Any],
+    has_alerts: bool,
+) -> List[Dict[str, Any]]:
+    """
+    Signale une absence de preuve (données non collectées), pas une vulnérabilité.
+
+    Lit le champ structuré ``unverified_data`` d'Agent 3. Pour une évaluation
+    antérieure à ce champ, se rabat sur la note de non-revérification puis sur
+    le statut de collecte du service.
+    """
+    parts = factors.get("unverified_data")
+    if parts is None:
+        parts = [
+            note for note in _normalize_text_list(factors.get("missing_data"))
+            if note.startswith("Données non revérifiées")
+        ]
+        if not parts and not has_alerts:
+            arn = str(resource_id or "").split(":")
+            service = str(
+                factors.get("service")
+                or (arn[2] if len(arn) > 5 and arn[0] == "arn" else str(rule_id or "").split("_")[0])
+            ).lower()
+            record = (collection_ctx.get("service_statuses") or {}).get(service)
+            status = record.get("status") if isinstance(record, dict) else record
+            if str(status).upper() in ("DENIED", "ERROR"):
+                parts = [f"collecte {service} en échec"]
+    parts = [str(part) for part in parts or []]
+    if not parts:
+        return []
+    return [_blocking_alert(
+        ALERT_INSUFFICIENT_INFORMATION, target_ref, resource_id, rule_id,
+        "Conclusion non vérifiable, données non vérifiées lors de la collecte : "
+        + " ; ".join(parts) + ".",
+        parts, ALERT_STATUS_UNVERIFIABLE_TECHNICAL, ROUTE_NONE,
+        ACTION_MARK_INCONCLUSIVE_TECHNICAL_BLOCKER,
+    )]
 
 
 def _detect_contradictions(
@@ -1557,7 +1700,7 @@ def _evaluate_agent1_collection_feasibility(
         and isinstance(resource_id, str)
         and resource_id.strip().lower().startswith("arn:aws:iam::aws:policy/")
     )
-    if is_aws_managed_policy:
+    if is_aws_managed_policy and not _iam_detailed_enabled():
         aws_managed_policy_limit = (
             "Limite connue d'Agent 1 (non modifié) : list_policies() utilise Scope='Local', "
             f"donc la politique gérée par AWS '{resource_id.strip()}' n'est pas collectée ; "
@@ -2248,6 +2391,18 @@ def _infer_target_operations_and_fields(
         }
 
     cap = AGENT1_COLLECTOR_CAPABILITIES[service]
+    if service == "iam" and _iam_detailed_enabled():
+        for pattern, operation, prop in _IAM_DETAILED_NEEDS:
+            if re.search(pattern, combined, flags=re.IGNORECASE):
+                listing = "list_users" if operation in ("list_mfa_devices", "list_access_keys") else operation
+                ops_needed = tuple(dict.fromkeys((listing, operation)))
+                return {
+                    "operations": ops_needed,
+                    "required_permissions": tuple(_IAM_PERMISSIONS[op] for op in ops_needed),
+                    "properties": (prop,),
+                    "missing_information": [prop],
+                    "unsupported_by_agent1_reason": None,
+                }
     for unsup_pat in cap["unsupported_keywords"]:
         if re.search(unsup_pat, combined, flags=re.IGNORECASE):
             return {

@@ -1,6 +1,7 @@
 import copy
 from datetime import datetime, timezone
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -248,12 +249,18 @@ def detect_drift(
 
     detected_at = _utc_now()
     drifts: list[dict[str, Any]] = []
+    # Une ressource n'est « ajoutée » que si la référence a pu vérifier son absence.
+    base_scope = _load_collection_scope(baseline["snapshot_id"], db_path)
+    additions_not_evaluated = 0
 
     # Ressources ajoutées
     for key in sorted(set(curr_map.keys()) - set(base_map.keys())):
         curr = curr_map[key]
         if _is_aws_managed_policy(curr) and not attachments_compared:
             skipped_resources += 1
+            continue
+        if not _was_collected(curr, base_scope):
+            additions_not_evaluated += 1
             continue
         drifts.append(
             {
@@ -365,6 +372,11 @@ def detect_drift(
         messages.append(
             f"{removals_not_evaluated} ressource(s) de la référence absente(s) de ce scan, non signalée(s) "
             "comme supprimée(s) : service ou région non collecté avec succès."
+        )
+    if additions_not_evaluated:
+        messages.append(
+            f"{additions_not_evaluated} ressource(s) non signalée(s) comme ajoutée(s) : "
+            "la référence n'avait pas collecté ce service ou cette région avec succès."
         )
     if skipped_properties or skipped_resources:
         result["not_evaluated"] = {"properties": len(skipped_properties), "resources": skipped_resources}
@@ -508,6 +520,26 @@ def normalize_prowler_finding(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_account_id(run_id: int, db_path: str | Path | None) -> str:
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT account_id FROM collection_runs WHERE id = ?", (run_id,)).fetchone()
+    return str(row["account_id"] or "") if row else ""
+
+
+def _is_other_account(record: Any, account_id: str) -> bool:
+    """Vrai seulement si le compte du constat est connu et différent de celui du scan."""
+    if not account_id or not isinstance(record, dict):
+        return False
+    cloud = record.get("cloud") if isinstance(record.get("cloud"), dict) else {}
+    account = cloud.get("account") if isinstance(cloud.get("account"), dict) else {}
+    found = {str(account.get("uid") or "")}
+    for resource in record.get("resources") or []:
+        parts = str(resource.get("uid") if isinstance(resource, dict) else "").split(":")
+        if len(parts) > 5 and parts[0] == "arn":
+            found.add(parts[4])
+    return any(re.fullmatch(r"\d{12}", value) and value != account_id for value in found)
+
+
 def import_prowler_findings(
     run_id: int,
     snapshot_id: int,
@@ -527,7 +559,11 @@ def import_prowler_findings(
         }
 
     records = _load_ocsf_records(path)
-    normalized = [normalize_prowler_finding(rec) for rec in records]
+    account_id = _run_account_id(run_id, db_path)
+    # Un constat d'un autre compte ne doit pas être rattaché à ce scan.
+    kept = [rec for rec in records if not _is_other_account(rec, account_id)]
+    ignored = len(records) - len(kept)
+    normalized = [normalize_prowler_finding(rec) for rec in kept]
     now = _utc_now()
 
     if save_to_db and normalized:
@@ -557,7 +593,7 @@ def import_prowler_findings(
 
     fail_count = sum(1 for f in normalized if f["status_code"] == "FAIL")
     pass_count = sum(1 for f in normalized if f["status_code"] == "PASS")
-    return {
+    result = {
         "status": "COMPLETED",
         "findings": normalized,
         "summary": {
@@ -567,6 +603,13 @@ def import_prowler_findings(
             "other": len(normalized) - fail_count - pass_count,
         },
     }
+    if ignored:
+        result["status"] = "PARTIAL"
+        result["summary"]["ignored_other_account"] = ignored
+        result["message"] = (
+            f"{ignored} contrôle(s) Prowler ignoré(s) : ils concernent un autre compte AWS que ce scan."
+        )
+    return result
 
 
 def run_analysis(

@@ -1510,6 +1510,14 @@ def _has_negation_polarity(text: str) -> bool:
     return bool(tokens & {"disabled", "desactive", "interdit", "impossible", "false", "faux", "unencrypted"})
 
 
+def _claim_is_stated(claim_text: str, sentence: str) -> bool:
+    """Vrai si la phrase contient l'affirmation mot pour mot, à la ponctuation près."""
+    def flat(text: str) -> str:
+        return " " + " ".join(re.findall(r"[a-z0-9_]+", _strip_accents(text.lower()))) + " "
+
+    return flat(claim_text) in flat(sentence)
+
+
 def _deterministic_compare_claim_with_chunks(
     claim_text: str,
     matches: Sequence[Tuple[DocumentChunk, float]],
@@ -1599,8 +1607,13 @@ def _deterministic_compare_claim_with_chunks(
                     chunk_refutes = True
             else:
                 # Confirmation uniquement si la quasi-totalité des termes clés est retrouvée
+                # La similarité lexicale ne suffit pas : l'affirmation doit figurer telle
+                # quelle dans la phrase (mêmes nombres, conditions et négations).
                 if coverage >= 0.80 and len(overlap) >= 5:
-                    chunk_supports = True
+                    if _claim_is_stated(claim_text, sentence):
+                        chunk_supports = True
+                    elif set(re.findall(r"\d+", claim_text)) - set(re.findall(r"\d+", sentence)):
+                        chunk_supports = chunk_refutes = True
 
         # Ne jamais laisser une réfutation écraser silencieusement un support dans le même chunk
         if chunk_supports and chunk_refutes:
