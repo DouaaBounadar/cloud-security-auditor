@@ -1386,7 +1386,6 @@ def _invoke_and_parse_llm_verifier(
 
     if not isinstance(parsed_obj, Mapping):
         return None, "Réponse LLM malformée (objet JSON attendu) : repli en INCONCLUSIVE."
-
     raw_evals = parsed_obj.get("claim_evaluations")
     if not isinstance(raw_evals, list) or not raw_evals:
         return None, "Réponse LLM incomplète ('claim_evaluations' absent ou vide) : repli en INCONCLUSIVE."
@@ -1724,6 +1723,63 @@ _OPENAI_RAG_SYSTEM_PROMPT = (
 )
 
 
+# Un texte court pourrait être un nom isolé : il n'est pas considéré comme un extrait public.
+_MIN_PUBLIC_EXTRACT_LENGTH = 30
+_WITHHELD_EXPLANATION = (
+    "Affirmation en texte libre non transmise au LLM externe (confidentialité) : à vérifier localement."
+)
+
+
+def _is_public_extract(claim_text: str, passages: Sequence[Mapping[str, Any]]) -> bool:
+    """Vrai si l'affirmation figure mot pour mot dans un passage de la base documentaire."""
+    def normalize(text: Any) -> str:
+        return " ".join(str(text).split()).casefold()
+
+    claim = normalize(claim_text).rstrip(" .;:!?")
+    if len(claim) < _MIN_PUBLIC_EXTRACT_LENGTH:
+        return False
+    pattern = rf"(?<!\w){re.escape(claim)}(?!\w)"
+    return any(
+        re.search(pattern, normalize(value))
+        for passage in passages
+        for value in passage.values()
+        if isinstance(value, str)
+    )
+
+
+def _build_external_payload(payload: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[str], str]:
+    """
+    Reconstruit l'envoi au LLM externe à partir de champs autorisés uniquement.
+
+    Retourne l'envoi, les claim_id retenus localement et le resource_id réel.
+    """
+    def only(pattern: str, value: Any) -> Optional[str]:
+        return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+    context = payload.get("evidence_context")
+    context = context if isinstance(context, Mapping) else {}
+    claims: List[Dict[str, Any]] = []
+    withheld: List[str] = []
+    for claim in payload.get("claims") or []:
+        if _is_public_extract(claim["claim_text"], claim["passages"]):
+            claims.append({key: claim[key] for key in ("claim_id", "claim_text", "passages")})
+        else:
+            withheld.append(claim["claim_id"])
+
+    external = {
+        "target_ref": only(r"(?:finding|drift):\d+", payload.get("target_ref")),
+        "resource_id": "resource-1" if payload.get("resource_id") else None,
+        "rule_id": only(r"[A-Za-z0-9_.-]{1,128}", payload.get("rule_id")),
+        "alert_type": only(r"[A-Z_]{1,64}", payload.get("alert_type")),
+        "evidence_context": {
+            "axes_concerned": [a for a in context.get("axes_concerned") or [] if a in ("G", "E", "I")],
+            "treat_as_unverified_not_false": bool(context.get("treat_as_unverified_not_false")),
+        },
+        "claims": claims,
+    }
+    return external, withheld, str(payload.get("resource_id") or "")
+
+
 def build_openai_rag_verifier(
     *,
     api_key: Optional[str] = None,
@@ -1768,6 +1824,15 @@ def build_openai_rag_verifier(
     ).strip().strip('"').strip("'")
 
     def _verifier(prompt_payload: Dict[str, Any]) -> str:
+        external, withheld, resource_id = _build_external_payload(prompt_payload)
+        local_evaluations = [
+            {"claim_id": cid, "verdict": VERDICT_INCONCLUSIVE, "explanation": _WITHHELD_EXPLANATION,
+             "supporting_doc_ids": []}
+            for cid in withheld
+        ]
+        if not external["claims"]:
+            return json.dumps({"claim_evaluations": local_evaluations}, ensure_ascii=False)
+
         post_fn = http_post
         if post_fn is None:
             import requests  # type: ignore[import-untyped]
@@ -1786,7 +1851,7 @@ def build_openai_rag_verifier(
                 {"role": "system", "content": _OPENAI_RAG_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": json.dumps(prompt_payload, ensure_ascii=False),
+                    "content": json.dumps(external, ensure_ascii=False),
                 },
             ],
         }
@@ -1801,7 +1866,17 @@ def build_openai_rag_verifier(
         content = message.get("content") if isinstance(message, Mapping) else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Réponse Gemini sans contenu textuel.")
-        return content
+        if resource_id:  # rétabli en local, avec l'échappement JSON
+            real = json.dumps(resource_id, ensure_ascii=False)[1:-1]
+            content = re.sub(r"(?<![A-Za-z0-9])resource-1(?!\d)", lambda _: real, content, flags=re.IGNORECASE)
+        if not withheld:
+            return content
+        try:
+            parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
+            received = [e for e in parsed["claim_evaluations"] if e.get("claim_id") not in withheld]
+        except Exception:
+            return content  # réponse malformée : traitée par l'appelant
+        return json.dumps({"claim_evaluations": received + local_evaluations}, ensure_ascii=False)
 
     return _verifier
 

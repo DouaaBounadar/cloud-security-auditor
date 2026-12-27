@@ -1383,9 +1383,10 @@ class TestAgent4RagVerifier(unittest.TestCase):
             target_ref="finding:501",
             resource_id="arn:aws:s3:::sample-bucket",
             rule_id="prowler-aws-s3_bucket_public_access",
+            # Extrait mot pour mot d'un passage public : seul ce type de texte est transmis.
             description=(
-                "Activer BlockPublicAcls supprime et ignore toutes les ACL publiques existantes "
-                "sur un compartiment S3 sans activer IgnorePublicAcls."
+                "Activer BlockPublicAcls bloque uniquement l'ajout de nouvelles ACL publiques "
+                "lors des requêtes PUT"
             ),
         )
         result = verify_alert_with_rag(alert, self.kb, llm_verifier=verifier)
@@ -1433,6 +1434,65 @@ class TestAgent4RagVerifier(unittest.TestCase):
         self.assertTrue(
             any("TimeoutError" in lim for lim in result["verification_limits"])
         )
+
+class TestAgent4LlmConfidentiality(unittest.TestCase):
+    """Le transport Gemini n'envoie que des champs autorisés, y compris sans Agent 3."""
+
+    ARN = "arn:aws:iam::123456789012:user/equipe-paie/carol"
+    PUBLIC = "La rotation des clés d'accès IAM limite la durée d'exposition d'une clé compromise."
+
+    def _run(self, claim_texts, answer=None):
+        from agents.agent4_rag_verifier import _invoke_and_parse_llm_verifier
+
+        chunk = DocumentChunk.__new__(DocumentChunk)
+        object.__setattr__(chunk, "to_trace_dict",
+                           lambda relevance_score=None: {"doc_id": "doc-1", "content": self.PUBLIC + " Suite."})
+        sent = []
+
+        class _Response:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+        def post(url, headers, json, timeout):
+            sent.append(json["messages"][1]["content"])
+            return _Response()
+
+        claims = [{"claim_id": f"claim_{i + 1}", "claim_text": t} for i, t in enumerate(claim_texts)]
+        alert = {"target_ref": "finding:1", "resource_id": self.ARN, "rule_id": "iam_user_accesskey_unused",
+                 "alert_type": "CONTRADICTION", "description": "Carol (carol@corp.com) sur 1234 5678 9012."}
+        parsed, _ = _invoke_and_parse_llm_verifier(
+            llm_verifier=build_openai_rag_verifier(api_key="sk-test-local-only", load_env=False, http_post=post),
+            alert=alert, claims=claims, retrieved_by_claim={c["claim_id"]: [(chunk, 1.0)] for c in claims},
+            evidence_context={"resource_id": self.ARN, "note": "carol", "axes_concerned": ["E", "carol"]})
+        self.assertEqual(alert["resource_id"], self.ARN)  # objets locaux intacts
+        self.assertEqual([c["claim_text"] for c in claims], list(claim_texts))
+        return sent, parsed
+
+    def test_free_text_claims_are_never_sent(self) -> None:
+        sent, parsed = self._run([
+            "L'utilisateur carol n'a pas de MFA sur ce compte.",
+            "User CAROL's access key has not been used for 90 days.",
+            "carol",
+            self.PUBLIC + " Carol n'est pas concernée.",
+        ])
+        self.assertEqual(sent, [])
+        self.assertEqual({p["verdict"] for p in parsed.values()}, {"INCONCLUSIVE"})
+        self.assertEqual(len(parsed), 4)
+
+    def test_only_public_extracts_are_sent_and_answer_is_restored(self) -> None:
+        answer = {"claim_evaluations": [{"claim_id": "claim_1", "verdict": "CONFIRMED",
+                                         "explanation": "Vrai pour Resource-1.", "supporting_doc_ids": ["doc-1"]}]}
+        sent, parsed = self._run([self.PUBLIC.upper(), "Carol n'a pas de rotation de clés en place."], answer)
+        for forbidden in ("carol\"", "n'a pas de rotation", "corp.com", "123456789012", "1234 5678", "equipe-paie",
+                          "description"):
+            self.assertNotIn(forbidden, sent[0].lower())
+        self.assertIn('"resource_id": "resource-1"', sent[0])
+        self.assertEqual(parsed["claim_1"]["explanation"], f"Vrai pour {self.ARN}.")
+        self.assertEqual(parsed["claim_2"]["verdict"], "INCONCLUSIVE")
+
 
 if __name__ == "__main__":
     unittest.main()
