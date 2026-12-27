@@ -550,9 +550,10 @@ def _collect_aws_managed_policies(
 				)),
 			)
 		else:
-			# Description partielle : les propriétés non lues ne sont pas vues comme supprimées.
-			properties.update(UNAVAILABLE_PROPERTY)
+			# Chaque propriété non lue est inconnue, jamais supprimée.
+			properties.update({k: dict(UNAVAILABLE_PROPERTY) for k in ("Path", "DefaultVersionId", "UpdateDate")})
 		properties["PolicyDocument"] = document if document is not None else dict(UNAVAILABLE_PROPERTY)
+		_mark_unverified(properties)
 		_add_resource(
 			context,
 			service="iam",
@@ -563,6 +564,58 @@ def _collect_aws_managed_policies(
 			region=None,
 			arn=arn,
 		)
+
+
+def _user_credentials(context: _ScanContext, client: Any, user_name: str | None) -> dict[str, Any]:
+	"""MFA et clés d'accès d'un utilisateur, sans numéro de série ni identifiant de clé.
+
+	Les deux lectures sont indépendantes. Une lecture en échec, même en cours de
+	pagination, vaut UNAVAILABLE et jamais une liste vide.
+	"""
+	reads = (
+		("MFADevices", "list_mfa_devices", "MFADevices", lambda row: {"EnableDate": _json_safe(row["EnableDate"])}),
+		("AccessKeys", "list_access_keys", "AccessKeyMetadata",
+		 lambda row: {"Status": row["Status"], "CreateDate": _json_safe(row["CreateDate"])}),
+	)
+	properties: dict[str, Any] = {}
+	for key, operation, result_key, keep in reads:
+		rows, succeeded = context.call(
+			"iam",
+			operation,
+			lambda operation=operation, result_key=result_key, keep=keep: _sanitized(lambda: sorted(
+				(keep(row) for row in _fetch_all(client, operation, result_key, UserName=user_name)),
+				key=lambda item: json.dumps(item, sort_keys=True),
+			)),
+		)
+		properties[key] = rows if succeeded else dict(UNAVAILABLE_PROPERTY)
+		if succeeded:
+			context.set_operation_count("iam", operation, len(rows))
+	return properties
+
+
+def _mark_unverified(properties: dict[str, Any]) -> None:
+	"""Signale les propriétés non lues pendant ce scan.
+
+	La fusion d'une relance conserve leurs anciennes valeurs : sans cette marque, elles
+	paraîtraient fraîchement vérifiées. Agent 2 ne compare pas ``_collection_status``.
+	"""
+	unread = sorted(
+		key for key, value in properties.items()
+		if isinstance(value, dict) and value.get("_collection_status") == "UNAVAILABLE"
+	)
+	if unread:
+		properties["_collection_status"] = _UNVERIFIED_PREFIX + ", ".join(unread)
+
+
+_UNVERIFIED_PREFIX = "PARTIAL: non vérifié pendant ce scan : "
+
+
+def unverified_property_names(properties: Any) -> list[str]:
+	"""Propriétés marquées non vérifiées : leur valeur peut dater d'un passage précédent."""
+	status = properties.get("_collection_status") if isinstance(properties, dict) else None
+	if not isinstance(status, str) or not status.startswith(_UNVERIFIED_PREFIX):
+		return []
+	return status[len(_UNVERIFIED_PREFIX):].split(", ")
 
 
 def _collect_iam_resources(context: _ScanContext) -> None:
@@ -625,6 +678,10 @@ def _collect_iam_resources(context: _ScanContext) -> None:
 					found if found is not None
 					else {key: dict(UNAVAILABLE_PROPERTY) for key in _IAM_DETAIL_LAYOUT[resource_type][2]}
 				)
+			if detailed and resource_type == "AWS::IAM::User":
+				properties.update(_user_credentials(context, client, raw.get("UserName")))
+			if detailed:
+				_mark_unverified(properties)
 			_add_resource(
 				context,
 				service="iam",

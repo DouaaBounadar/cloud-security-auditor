@@ -3,6 +3,7 @@ import gc
 import hashlib
 import hmac
 import json
+import logging
 import os
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from agents.agent1_cartographe import (
     run_cartography,
 )
 from agents.agent2_analyste import detect_drift
+from agents import agent3_evaluateur as agent3
 from agents.agent3_evaluateur import (
     _build_resource_index,
     _minimize_context_for_llm,
@@ -314,6 +316,28 @@ def _detail_pages() -> list:
     ]
 
 
+KEY_ID = "AKIAEXEMPLEKEY000001"
+SERIAL = f"{ACCOUNT_ARN}:mfa/telephone-de-alice"
+SECRET_KEY = "cle-secrete-jamais-renvoyee-par-aws"
+
+
+def _device(day: int = 1) -> dict:
+    return {"UserName": "alice", "SerialNumber": SERIAL, "EnableDate": datetime(2026, 3, day, tzinfo=timezone.utc)}
+
+
+def _access_key(status: str = "Active", month: int = 6) -> dict:
+    return {"UserName": "alice", "AccessKeyId": KEY_ID, "SecretAccessKey": SECRET_KEY, "Status": status,
+            "CreateDate": datetime(2026, month, 1, tzinfo=timezone.utc)}
+
+
+def _mfa_pages(*devices: dict) -> list:
+    return [{"MFADevices": list(devices)}]
+
+
+def _key_pages(*keys: dict) -> list:
+    return [{"AccessKeyMetadata": list(keys)}]
+
+
 class RecordingClient(FakeClient):
     """Note chaque opération AWS demandée."""
 
@@ -323,7 +347,15 @@ class RecordingClient(FakeClient):
 
     def get_paginator(self, operation: str) -> FakePaginator:
         self.called.append(operation)
-        return super().get_paginator(operation)
+        pages = self.paginators[operation]
+        if not callable(pages):
+            return super().get_paginator(operation)
+
+        class _Paginator(FakePaginator):
+            def paginate(self, **kwargs: Any) -> Any:
+                return pages(**kwargs)
+
+        return _Paginator([])
 
     def __getattr__(self, name: str) -> Any:
         method = super().__getattr__(name)
@@ -338,7 +370,7 @@ class RecordingClient(FakeClient):
 class Agent1DetailedIamTests(unittest.TestCase):
     def _client(
         self, pages: list | None = None, details: Any = None, trust: dict | None = None,
-        get_policy: Any = None, version: Any = None,
+        get_policy: Any = None, version: Any = None, mfa: Any = None, keys: Any = None,
     ) -> RecordingClient:
         pages = pages if pages is not None else _detail_pages()
         base = successful_iam_client()
@@ -349,12 +381,15 @@ class Agent1DetailedIamTests(unittest.TestCase):
             "list_policies": [{"Policies": [{"PolicyId": "ANPA1", "PolicyName": "boundary", "Arn": BOUNDARY_ARN}]}],
             "list_groups": [{"Groups": [{"GroupId": "AGPA1", "GroupName": "dev", "Arn": GROUP_ARN}]}],
         })
+        base.paginators["list_mfa_devices"] = mfa if mfa is not None else _mfa_pages(_device())
+        base.paginators["list_access_keys"] = keys if keys is not None else _key_pages(_access_key())
         by_marker = dict(zip((None, "page-2"), pages))
         base.responses["get_account_authorization_details"] = details or (
             lambda **kwargs: by_marker[kwargs.get("Marker")]
         )
         base.responses["get_policy"] = get_policy or {"Policy": {
             "Arn": ADMIN_ARN, "PolicyName": "AdministratorAccess", "Path": "/", "DefaultVersionId": "v7",
+            "UpdateDate": datetime(2026, 1, 1, tzinfo=timezone.utc),
             "AttachmentCount": 3}}
         base.responses["get_policy_version"] = version or (
             lambda **kwargs: {"PolicyVersion": {"VersionId": kwargs["VersionId"], "Document": _document("*")}})
@@ -415,8 +450,8 @@ class Agent1DetailedIamTests(unittest.TestCase):
         self.assertNotIn(SECRET, dump)
 
     def _assert_all_unavailable(self, result: dict) -> None:
-        self.assertEqual(self._properties(result, "AWS::IAM::User"),
-                         {"UserName": "alice", **{key: UNAVAILABLE for key in DETAIL_KEYS}})
+        user = self._properties(result, "AWS::IAM::User")
+        self.assertEqual({key: user[key] for key in DETAIL_KEYS}, {key: UNAVAILABLE for key in DETAIL_KEYS})
         self.assertEqual(self._properties(result, "AWS::IAM::Group")["AttachedPolicies"], UNAVAILABLE)
         self.assertEqual(self._properties(result, "AWS::IAM::Role")["InlinePolicies"], UNAVAILABLE)
 
@@ -483,8 +518,9 @@ class Agent1DetailedIamTests(unittest.TestCase):
             # Relance ciblée refusée : les valeurs connues ne sont pas écrasées.
             merge_targeted_cartography_into_run(saved["run_id"], saved["snapshot_id"], denied, db_path=db_path)
             stored = get_snapshot_resources(saved["snapshot_id"], db_path=db_path)
-            self.assertEqual(next(r["properties"] for r in stored if r["resource_type"] == "AWS::IAM::User"),
-                             expected)
+            kept = next(r["properties"] for r in stored if r["resource_type"] == "AWS::IAM::User")
+            self.assertIn("non vérifié", kept.pop("_collection_status"))
+            self.assertEqual(kept, expected)
 
             # Pendant un refus, une vraie suppression et un vrai changement restent signalés.
             denied["resources"] = [r for r in denied["resources"] if r["resource_type"] != "AWS::IAM::Role"]
@@ -654,6 +690,366 @@ class Agent1DetailedIamTests(unittest.TestCase):
         self._scan(client)
         self.assertIn("get_account_authorization_details", client.called)
         self.assertTrue(all(name.startswith(("get_", "list_")) for name in client.called), client.called)
+
+
+class Agent1CredentialTests(unittest.TestCase):
+    """Étape 6 : MFA et clés d'accès."""
+
+    _client = Agent1DetailedIamTests._client
+    _scan = Agent1DetailedIamTests._scan
+    _drift = Agent1DetailedIamTests._drift
+    _properties = staticmethod(Agent1DetailedIamTests._properties)
+
+    def _user(self, **client_options: Any) -> dict:
+        return self._properties(self._scan(self._client(**client_options)), "AWS::IAM::User")
+
+    def test_disabled_collects_no_credential_information(self) -> None:
+        client = self._client()
+        result = self._scan(client, "false")
+        self.assertNotIn("list_mfa_devices", client.called)
+        self.assertNotIn("list_access_keys", client.called)
+        self.assertEqual(self._properties(result, "AWS::IAM::User"), {"UserName": "alice"})
+
+    def test_exact_format_for_users_only(self) -> None:
+        result = self._scan(self._client(keys=_key_pages(_access_key("Inactive", 7), _access_key())))
+        user = self._properties(result, "AWS::IAM::User")
+        self.assertEqual(user["MFADevices"], [{"EnableDate": "2026-03-01T00:00:00Z"}])
+        self.assertEqual(user["AccessKeys"], [
+            {"Status": "Active", "CreateDate": "2026-06-01T00:00:00Z"},
+            {"Status": "Inactive", "CreateDate": "2026-07-01T00:00:00Z"}])
+        self.assertNotIn("_collection_status", user)
+        for resource_type in ("AWS::IAM::Role", "AWS::IAM::Group"):
+            properties = self._properties(result, resource_type)
+            self.assertNotIn("MFADevices", properties)
+            self.assertNotIn("AccessKeys", properties)
+
+    def test_successful_read_with_nothing_is_an_empty_list(self) -> None:
+        user = self._user(mfa=_mfa_pages(), keys=_key_pages())
+        self.assertEqual((user["MFADevices"], user["AccessKeys"]), ([], []))
+
+    def test_every_page_is_read(self) -> None:
+        user = self._user(keys=_key_pages(_access_key()) + _key_pages(_access_key("Inactive", 7)))
+        self.assertEqual(len(user["AccessKeys"]), 2)
+
+    def test_failure_on_second_page_is_unavailable_not_partial(self) -> None:
+        def pages(**_kwargs: Any) -> Any:
+            yield {"MFADevices": [_device()]}
+            _denied()
+
+        user = self._user(mfa=pages)
+        self.assertEqual(user["MFADevices"], UNAVAILABLE)
+        self.assertEqual(len(user["AccessKeys"]), 1)
+
+    def test_each_read_fails_independently(self) -> None:
+        for failing, other in (("mfa", "AccessKeys"), ("keys", "MFADevices")):
+            with self.subTest(failing):
+                result = self._scan(self._client(**{failing: _denied}))
+                user = self._properties(result, "AWS::IAM::User")
+                unread = "MFADevices" if failing == "mfa" else "AccessKeys"
+                self.assertEqual(user[unread], UNAVAILABLE)
+                self.assertEqual(len(user[other]), 1)
+                self.assertTrue(user["_collection_status"].endswith(unread))
+                self.assertEqual(result["scan_metadata"]["status"], "PARTIAL")
+
+    def test_denial_for_one_user_does_not_affect_the_others(self) -> None:
+        def pages(UserName: str) -> Any:
+            if UserName == "bob":
+                _denied()
+            return _mfa_pages()
+
+        client = self._client(mfa=pages)
+        client.paginators["list_users"] = [{"Users": [
+            {"UserId": "AIDA1", "UserName": "alice", "Arn": USER_ARN},
+            {"UserId": "AIDA2", "UserName": "bob", "Arn": f"{ACCOUNT_ARN}:user/bob"}]}]
+        by_id = {r["resource_id"]: r["properties"] for r in self._scan(client)["resources"]}
+        self.assertEqual(by_id["AIDA1"]["MFADevices"], [])
+        self.assertEqual(by_id["AIDA2"]["MFADevices"], UNAVAILABLE)
+
+    def test_credential_identifiers_never_appear_anywhere(self) -> None:
+        def broken(**_kwargs: Any) -> Any:
+            raise ValueError(f"{KEY_ID} {SERIAL}")
+
+        for options in ({}, {"keys": broken}):
+            with self.subTest(options=list(options)):
+                with self.assertLogs(level="DEBUG") as logs:
+                    logging.getLogger().debug("témoin")
+                    result = self._scan(self._client(**options))
+                exposed = [json.dumps(result), "\n".join(logs.output)]
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    db_path = Path(tmp_dir) / "c.db"
+                    save_cartography_result(result, db_path=db_path)
+                    with contextlib.closing(get_connection(db_path)) as conn:
+                        exposed.append("\n".join(conn.iterdump()))
+                    gc.collect()
+                index = _build_resource_index(result["resources"])
+                user = self._properties(result, "AWS::IAM::User")
+                context = _prepare_context("FINDING", {"id": 1, "rule_id": "iam_x", "resource_id": USER_ARN},
+                                           index, {}, {})
+                sent = json.dumps(_minimize_context_for_llm(context, index)[0])
+                exposed.append(sent)
+                self.assertIn("MFADevices", user)
+                self.assertIn("mfa_device_count", sent)
+                for forbidden in (KEY_ID, KEY_ID[-4:] + '"', "telephone-de-alice", ":mfa/", SECRET_KEY,
+                                  "AccessKeyId", "SerialNumber"):
+                    for text in exposed:
+                        self.assertNotIn(forbidden, text)
+
+    def test_identical_scans_on_different_days_are_not_drift(self) -> None:
+        first, later = self._scan(self._client()), self._scan(self._client())
+        for resource in later["resources"]:
+            resource["collected_at"] = "2027-03-01T00:00:00Z"
+        self.assertEqual(self._drift(first, later)["drifts"], [])
+
+    def test_old_baseline_and_failures_create_no_false_drift(self) -> None:
+        with patch.dict(os.environ):
+            step5 = self._scan(self._client())
+        for resource in step5["resources"]:  # référence sans ces propriétés
+            resource["properties"].pop("MFADevices", None)
+            resource["properties"].pop("AccessKeys", None)
+        good = self._scan(self._client())
+        denied = self._scan(self._client(mfa=_denied, keys=_denied))
+        for baseline, current in ((step5, good), (good, denied), (denied, good), (denied, denied),
+                                  (good, self._scan(self._client(), "false"))):
+            self.assertEqual(self._drift(baseline, current)["drifts"], [])
+
+    def test_real_changes_are_detected(self) -> None:
+        baseline = self._scan(self._client())
+        changes = {
+            "clé désactivée": ({"keys": _key_pages(_access_key("Inactive"))}, "AccessKeys"),
+            "clé supprimée": ({"keys": _key_pages()}, "AccessKeys"),
+            "clé remplacée": ({"keys": _key_pages(_access_key(month=8))}, "AccessKeys"),
+            "MFA retiré": ({"mfa": _mfa_pages()}, "MFADevices"),
+            "MFA remplacé": ({"mfa": _mfa_pages(_device(9))}, "MFADevices"),
+        }
+        for label, (options, key) in changes.items():
+            with self.subTest(label):
+                drifts = self._drift(baseline, self._scan(self._client(**options)))["drifts"]
+                self.assertEqual([list(d["diff"]) for d in drifts], [[key]])
+
+    def test_failed_rescan_marks_kept_values_as_unverified(self) -> None:
+        good = self._scan(self._client())
+        denied = self._scan(self._client(mfa=_denied))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "m.db"
+            saved = save_cartography_result(good, db_path=db_path)
+            approve_baseline(saved["snapshot_id"], approved_by="tester", db_path=db_path)
+
+            def stored_user() -> dict:
+                rows = get_snapshot_resources(saved["snapshot_id"], db_path=db_path)
+                return next(r["properties"] for r in rows if r["resource_type"] == "AWS::IAM::User")
+
+            merge_targeted_cartography_into_run(saved["run_id"], saved["snapshot_id"], denied, db_path=db_path)
+            kept = stored_user()
+            self.assertEqual(kept["MFADevices"], self._properties(good, "AWS::IAM::User")["MFADevices"])
+            self.assertEqual(kept["_collection_status"], "PARTIAL: non vérifié pendant ce scan : MFADevices")
+            self.assertEqual(detect_drift(saved["run_id"], saved["snapshot_id"], db_path=db_path)["drifts"], [])
+
+            merge_targeted_cartography_into_run(saved["run_id"], saved["snapshot_id"], good, db_path=db_path)
+            self.assertNotIn("_collection_status", stored_user())
+            gc.collect()
+
+    def test_refused_aws_policy_rescan_is_marked_as_unverified(self) -> None:
+        good = self._scan(self._client())
+        expected = next(r["properties"] for r in good["resources"] if r["resource_id"] == ADMIN_ARN)
+        for operation in ("get_policy", "version"):
+            with self.subTest(operation), tempfile.TemporaryDirectory() as tmp_dir:
+                denied = self._scan(self._client(**{operation: _denied}))
+                db_path = Path(tmp_dir) / "p.db"
+                saved = save_cartography_result(good, db_path=db_path)
+                merge_targeted_cartography_into_run(saved["run_id"], saved["snapshot_id"], denied, db_path=db_path)
+                kept = next(r["properties"] for r in get_snapshot_resources(saved["snapshot_id"], db_path=db_path)
+                            if r["resource_id"] == ADMIN_ARN)
+                self.assertIn("PolicyDocument", kept.pop("_collection_status"))
+                self.assertEqual(kept, expected)
+                gc.collect()
+
+    def test_only_read_operations_are_called(self) -> None:
+        client = self._client()
+        self._scan(client)
+        self.assertIn("list_mfa_devices", client.called)
+        self.assertIn("list_access_keys", client.called)
+        self.assertTrue(all(name.startswith(("get_", "list_")) for name in client.called), client.called)
+
+
+PUBLIC_TRUST = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole"}]}
+NOTE = "non revérifiées"
+USER, ROLE, GROUP = "AWS::IAM::User", "AWS::IAM::Role", "AWS::IAM::Group"
+LOCAL_POLICY, AWS_POLICY, PASSWORD = "boundary", "aws-admin", "AWS::IAM::AccountPasswordPolicy"
+ALL_LABELS = {USER, ROLE, GROUP, LOCAL_POLICY, AWS_POLICY, PASSWORD}
+
+
+def _label(resource: dict) -> str:
+    if resource["resource_type"] != "AWS::IAM::ManagedPolicy":
+        return resource["resource_type"]
+    return AWS_POLICY if resource["resource_id"] == ADMIN_ARN else LOCAL_POLICY
+
+
+class UnverifiedRescanTests(unittest.TestCase):
+    """Après une relance refusée : rien d'ancien vers le LLM, notes locales inchangées."""
+
+    _client = Agent1DetailedIamTests._client
+    _scan = Agent1DetailedIamTests._scan
+
+    def _iam(self, *refused: str) -> RecordingClient:
+        client = self._client(trust=PUBLIC_TRUST)
+        client.responses["get_account_password_policy"] = {"PasswordPolicy": {"MinimumPasswordLength": 14}}
+        for operation in refused:
+            target = client.paginators if operation in client.paginators else client.responses
+            target[operation] = _denied
+        return client
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(gc.collect)
+        self.db = Path(tmp.name) / "u.db"
+        self.good = self._scan(self._iam())
+        saved = save_cartography_result(self.good, db_path=self.db)
+        self.run_id, self.snapshot_id = saved["run_id"], saved["snapshot_id"]
+        approve_baseline(self.snapshot_id, approved_by="tester", db_path=self.db)
+        self.targets: dict = {}
+        with contextlib.closing(get_connection(self.db)) as conn, conn:
+            for resource in self.good["resources"]:
+                cursor = conn.execute(
+                    "INSERT INTO findings (run_id, snapshot_id, rule_id, severity, status_code, resource_id, "
+                    "title, details_json, created_at) VALUES (?, ?, 'iam_x', 'HIGH', 'FAIL', ?, 't', '{}', 'now')",
+                    (self.run_id, self.snapshot_id, resource["arn"] or resource["resource_id"]))
+                self.targets[cursor.lastrowid] = _label(resource)
+
+    def _rescan(self, *refused: str) -> None:
+        merge_targeted_cartography_into_run(
+            self.run_id, self.snapshot_id, self._scan(self._iam(*refused)), db_path=self.db)
+
+    def _stored(self) -> dict:
+        return {_label(r): r["properties"] for r in get_snapshot_resources(self.snapshot_id, db_path=self.db)}
+
+    def _evaluate(self) -> tuple[dict, dict]:
+        """Contextes envoyés au LLM et évaluations locales, par ressource."""
+        sent: dict = {}
+
+        def fake_llm(context: dict, **kwargs: Any) -> dict:
+            sent[self.targets[context["event"]["id"]]] = json.loads(json.dumps(context))
+            raise RuntimeError("hors ligne")
+
+        with patch.object(agent3, "_call_llm_for_gei", fake_llm):
+            result = agent3.evaluate_run_risks(self.run_id, db_path=self.db, save_to_db=False)
+        local = {self.targets[int(a["target_ref"].split(":")[1])]: a for a in result["assessments"]}
+        return sent, local
+
+    @staticmethod
+    def _scores(local: dict) -> dict:
+        return {label: (a["factors"]["G"], a["factors"]["E"], a["factors"]["I"], a["score"])
+                for label, a in local.items()}
+
+    def _masked(self, sent: dict) -> set:
+        return {label for label, context in sent.items()
+                if context["agent1_resource"].get("collection") == "UNAVAILABLE"}
+
+    def test_complete_collection_has_no_marker(self) -> None:
+        sent, local = self._evaluate()
+        self.assertEqual(set(sent), ALL_LABELS)
+        self.assertEqual(self._masked(sent), set())
+        self.assertEqual(local[ROLE]["factors"]["E"], 5)
+        self.assertNotIn(NOTE, json.dumps(local, ensure_ascii=False))
+
+    def test_refused_listing_masks_only_that_resource_type(self) -> None:
+        before_stored, before = self._stored(), self._scores(self._evaluate()[1])
+        cases = {"list_users": USER, "list_roles": ROLE, "list_groups": GROUP,
+                 "list_policies": LOCAL_POLICY, "get_account_password_policy": PASSWORD}
+        for operation, label in cases.items():
+            with self.subTest(operation):
+                self._rescan(operation)
+                sent, local = self._evaluate()
+                self.assertEqual(self._masked(sent), {label})
+                self.assertEqual(set(sent[label]["agent1_resource"]),
+                                 {"resource_type", "service", "resource_id", "collection"})
+                self.assertIn("la ressource entière", " ".join(local[label]["factors"]["missing_data"]))
+                self.assertIn(NOTE, local[label]["justification"])
+                self.assertEqual(self._scores(local), before)
+                self.assertEqual(self._stored()[label], before_stored[label])
+                self._rescan()
+
+    def test_public_role_keeps_its_local_exposure(self) -> None:
+        self._rescan("list_roles")
+        sent, local = self._evaluate()
+        self.assertNotIn("trust", sent[ROLE]["agent1_resource"])
+        self.assertEqual(local[ROLE]["factors"]["E"], 5)
+        self.assertIn(NOTE, local[ROLE]["factors"]["llm_proposal"]["E"]["justification"])
+
+    def test_partial_refusals_mask_only_marked_properties(self) -> None:
+        before = self._scores(self._evaluate()[1])
+        for refused in (("list_mfa_devices",), ("list_access_keys",), ("list_mfa_devices", "list_access_keys")):
+            with self.subTest(refused):
+                self._rescan(*refused)
+                sent, local = self._evaluate()
+                user = sent[USER]["agent1_resource"]
+                self.assertEqual(user["mfa_device_count"] == "UNAVAILABLE", "list_mfa_devices" in refused)
+                self.assertEqual(user["access_keys"] == "UNAVAILABLE", "list_access_keys" in refused)
+                self.assertEqual(len(user["attached_policy_names"]), 2)
+                self.assertEqual(self._masked(sent), set())
+                self.assertIn(NOTE, local[USER]["justification"])
+                self.assertNotIn(NOTE, local[ROLE]["justification"])
+                self.assertEqual(self._scores(local), before)
+                self.assertIsInstance(self._stored()[USER]["MFADevices"], list)
+                self._rescan()
+
+    def test_refused_detailed_collection_never_sends_old_documents(self) -> None:
+        sent = self._evaluate()[0]
+        signals = sent[GROUP]["agent1_resource"]["policy_signals"]
+        self.assertEqual(signals["documents_not_read"], 0)
+        self.assertIs(signals["allow_all_actions_all_resources"], False)
+        before_stored = self._stored()
+        self._rescan("get_account_authorization_details")
+        sent, local = self._evaluate()
+        self.assertEqual(self._masked(sent), {AWS_POLICY})
+        for label in (USER, ROLE, GROUP):
+            resource = sent[label]["agent1_resource"]
+            self.assertEqual(resource["attached_policy_names"], "UNAVAILABLE")
+            self.assertIsNone(resource["policy_signals"]["allow_all_actions_all_resources"])
+            self.assertEqual(resource["policy_signals"]["sensitive_actions"], [])
+            if label != ROLE:  # ce rôle n'a aucune politique
+                self.assertGreater(resource["policy_signals"]["documents_not_read"], 0)
+        self.assertIn(NOTE, local[AWS_POLICY]["justification"])
+        self.assertEqual(self._stored()[AWS_POLICY], before_stored[AWS_POLICY])
+        self.assertEqual(self._stored()[USER]["AttachedPolicies"], before_stored[USER]["AttachedPolicies"])
+
+    def test_unread_attached_policy_is_counted_as_not_read(self) -> None:
+        self._rescan("get_policy")
+        sent, local = self._evaluate()
+        signals = sent[GROUP]["agent1_resource"]["policy_signals"]
+        self.assertIsNone(signals["allow_all_actions_all_resources"])
+        self.assertEqual(signals["documents_not_read"], 1)
+        self.assertIn("document(s) de politique", local[GROUP]["justification"])
+
+    def test_complete_refusal_masks_everything_and_leaks_nothing(self) -> None:
+        before_stored, before = self._stored(), self._scores(self._evaluate()[1])
+        self._rescan("list_users", "list_roles", "list_groups", "list_policies",
+                     "get_account_password_policy", "get_account_authorization_details")
+        sent, local = self._evaluate()
+        self.assertEqual(self._masked(sent), ALL_LABELS)
+        self.assertEqual(self._scores(local), before)
+        self.assertEqual(self._stored(), before_stored)
+        text = json.dumps(sent, ensure_ascii=False)
+        for forbidden in (SECRET, REFERER, EXTERNAL_ID, KEY_ID, SERIAL, "alice", "123456789012", "Statement",
+                          "policy_signals", "mfa_device_count", "access_keys", "trust"):
+            self.assertNotIn(forbidden, text)
+
+    def test_successful_rescan_lifts_markers_despite_recorded_errors(self) -> None:
+        self._rescan("list_users", "list_roles", "get_account_authorization_details", "list_mfa_devices")
+        self._rescan()
+        with contextlib.closing(get_connection(self.db)) as conn:
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM collection_errors").fetchone()[0], 0)
+        sent, local = self._evaluate()
+        self.assertEqual(self._masked(sent), set())
+        self.assertEqual(sent[USER]["agent1_resource"]["mfa_device_count"], 1)
+        self.assertNotIn(NOTE, json.dumps(local, ensure_ascii=False))
+
+    def test_refused_rescans_create_no_drift(self) -> None:
+        for refused in (("list_users",), ("list_mfa_devices", "list_access_keys"),
+                        ("get_account_authorization_details",), ("get_policy",)):
+            with self.subTest(refused):
+                self._rescan(*refused)
+                self.assertEqual(detect_drift(self.run_id, self.snapshot_id, db_path=self.db)["drifts"], [])
 
 
 if __name__ == "__main__":

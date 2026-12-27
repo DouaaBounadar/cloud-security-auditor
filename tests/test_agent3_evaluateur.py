@@ -1008,5 +1008,34 @@ class TestAgent3Confidentiality(unittest.TestCase):
         self.assertEqual((resource["RoleName"], resource["Path"]), ("AWSServiceRoleForSupport", path))
 
 
+class TestAgent3UnreadIamDetection(unittest.TestCase):
+    """Détection des ressources non relues à partir des statuts bruts du dernier passage."""
+
+    USER = {"service": "iam", "resource_type": "AWS::IAM::User", "arn": USER_ARN, "properties": {"UserName": "a"}}
+
+    def test_unexplained_service_failure_hides_every_iam_resource(self) -> None:
+        record = {"status": "DENIED", "operations": [{"operation": "list_users", "status": "COMPLETED"}]}
+        for candidate in (record, {"status": "ERROR", "operations": []}):
+            self.assertTrue(agent3._is_unread_iam_resource(self.USER, candidate))
+
+    def test_old_snapshot_formats_are_left_unchanged(self) -> None:
+        for record in (None, "DENIED", {}, {"status": "COMPLETED"}, {"status": "COMPLETED", "operations": []}):
+            with self.subTest(record=record):
+                self.assertIs(agent3._mask_unverified(self.USER, record), self.USER)
+
+    def test_other_services_are_never_masked(self) -> None:
+        bucket = {"service": "s3", "resource_type": "AWS::S3::Bucket", "resource_id": "b",
+                  "properties": {"versioning": "Enabled"}}
+        record = {"status": "DENIED", "operations": [{"operation": "list_users", "status": "DENIED"}]}
+        self.assertIs(agent3._mask_unverified(bucket, record), bucket)
+        self.assertIsNone(agent3._unverified_note(bucket, {}, record))
+
+    def test_masking_does_not_alter_the_original(self) -> None:
+        record = {"status": "DENIED", "operations": [{"operation": "list_users", "status": "DENIED"}]}
+        masked = agent3._mask_unverified(self.USER, record)
+        self.assertEqual(masked["properties"], {"_collection_status": "UNAVAILABLE"})
+        self.assertEqual(self.USER["properties"], {"UserName": "a"})
+
+
 if __name__ == "__main__":
     unittest.main()

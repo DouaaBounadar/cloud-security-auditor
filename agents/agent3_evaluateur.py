@@ -9,6 +9,7 @@ from typing import Any
 from dotenv import load_dotenv
 import requests
 
+from agents.agent1_cartographe import UNAVAILABLE_PROPERTY, unverified_property_names
 from database import get_connection, init_db
 
 
@@ -1095,6 +1096,94 @@ def _summarize_iam_properties(
     return summary
 
 
+# ------------------------------------------------------------------------------
+# Données non revérifiées : après une relance refusée, la base garde les valeurs
+# du passage précédent. Le calcul local les utilise encore ; le LLM ne les reçoit pas.
+# ------------------------------------------------------------------------------
+
+_IAM_LISTING_OPERATIONS = {
+    "AWS::IAM::User": "list_users",
+    "AWS::IAM::Role": "list_roles",
+    "AWS::IAM::Group": "list_groups",
+    "AWS::IAM::ManagedPolicy": "list_policies",
+    "AWS::IAM::AccountPasswordPolicy": "get_account_password_policy",
+}
+_UNVERIFIED_LIMIT = (
+    "Des données IAM n'ont pas été revérifiées : elles sont indisponibles, et les "
+    "dérives décrivent une observation antérieure."
+)
+
+
+def _is_unread_iam_resource(resource: dict[str, Any], iam_record: Any) -> bool:
+    """
+    Vrai si la dernière collecte IAM n'a pas pu relire cette ressource.
+
+    Se fonde sur les statuts bruts des opérations, remplacés à chaque relance ;
+    les erreurs enregistrées des passages précédents sont ignorées.
+    """
+    if resource.get("service") != "iam" or not isinstance(iam_record, dict):
+        return False
+    operations = {
+        op.get("operation"): op.get("status")
+        for op in iam_record.get("operations") or [] if isinstance(op, dict)
+    }
+    # Échec du service qu'aucune opération n'explique : rien n'a été relu.
+    if iam_record.get("status") in ("ERROR", "DENIED") and all(s == "COMPLETED" for s in operations.values()):
+        return True
+    if not operations:
+        return False
+    resource_type = resource.get("resource_type")
+    identifier = str(resource.get("arn") or resource.get("resource_id") or "")
+    if resource_type == "AWS::IAM::ManagedPolicy" and ":iam::aws:policy/" in identifier:
+        # Ces politiques ne sont lues que par la collecte détaillée.
+        return operations.get("get_account_authorization_details") != "COMPLETED"
+    return operations.get(_IAM_LISTING_OPERATIONS.get(resource_type)) not in (None, "COMPLETED")
+
+
+def _mask_unverified(resource: dict[str, Any], iam_record: Any) -> dict[str, Any]:
+    """Copie destinée au LLM, sans les valeurs non revérifiées. L'original est intact."""
+    if _is_unread_iam_resource(resource, iam_record):
+        return {**resource, "properties": dict(UNAVAILABLE_PROPERTY)}
+    names = unverified_property_names(resource.get("properties"))
+    if not names:
+        return resource
+    masked = {name: dict(UNAVAILABLE_PROPERTY) for name in names}
+    return {**resource, "properties": {**resource["properties"], **masked}}
+
+
+def _unverified_note(
+    resource: dict[str, Any] | None,
+    resources_by_id: dict[str, dict[str, Any] | None],
+    iam_record: Any,
+) -> str | None:
+    """Signale, pour l'usage local, ce qui n'a pas été revérifié."""
+    if not resource:
+        return None
+    parts: list[str] = []
+    properties = resource.get("properties") or {}
+    if _is_unread_iam_resource(resource, iam_record):
+        parts.append("la ressource entière")
+    else:
+        parts.extend(unverified_property_names(properties))
+    attached = properties.get("AttachedPolicies") if resource.get("service") == "iam" else None
+    stale = 0
+    for arn in _as_list(None if _is_unavailable_value(attached) else attached):
+        policy = resources_by_id.get(_normalize_identifier(arn))
+        if policy and (
+            _is_unread_iam_resource(policy, iam_record)
+            or "PolicyDocument" in unverified_property_names(policy.get("properties"))
+        ):
+            stale += 1
+    if stale:
+        parts.append(f"{stale} document(s) de politique rattachée")
+    if not parts:
+        return None
+    return (
+        "Données non revérifiées lors de la dernière collecte : " + ", ".join(parts)
+        + ". Le calcul local utilise les dernières valeurs disponibles."
+    )
+
+
 def _is_iam_context(context: dict[str, Any]) -> bool:
     resource = context.get("agent1_resource")
     if resource:
@@ -2138,6 +2227,15 @@ def evaluate_run_risks(
 
         collection_context = _reconstruct_collection_context(conn, run_id)
 
+        # Statuts bruts, sans réconciliation avec les erreurs des passages précédents.
+        run_services = conn.execute(
+            "SELECT services_attempted_json FROM collection_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+
+    services_record = _safe_json_load(run_services[0]) if run_services else None
+    iam_record = services_record.get("iam") if isinstance(services_record, dict) else None
+
     # --------------------------------------------------------------------------
     # 2. PRÉPARATION DES RESSOURCES
     # --------------------------------------------------------------------------
@@ -2154,6 +2252,9 @@ def evaluate_run_risks(
         prepared_resources.append(resource_clean)
 
     resources_by_id = _build_resource_index(prepared_resources)
+    llm_resources_by_id = _build_resource_index(
+        [_mask_unverified(resource, iam_record) for resource in prepared_resources]
+    )
 
     drifts_by_res = _build_correlation_index(drifts)
     findings_by_res = _build_correlation_index(findings)
@@ -2186,7 +2287,15 @@ def evaluate_run_risks(
         )
 
         # 4.2 Proposition des notes G, E et I
-        llm_context, aliases = _minimize_context_for_llm(context, resources_by_id)
+        matched_resource = context.get("agent1_resource")
+        unverified = _unverified_note(matched_resource, resources_by_id, iam_record)
+        llm_view = context
+        if matched_resource:
+            llm_view = {**context, "agent1_resource": _mask_unverified(matched_resource, iam_record)}
+        llm_context, aliases = _minimize_context_for_llm(llm_view, llm_resources_by_id)
+        if unverified:
+            context["missing_data"].append(unverified)
+            llm_context["analysis_limits"].append(_UNVERIFIED_LIMIT)
         mode = "hybrid_llm"
 
         if use_llm:
@@ -2254,6 +2363,14 @@ def evaluate_run_risks(
             f"=> Score={score:.2f}/100 ({level}). "
             f"{global_summary}"
         ).strip()
+
+        if unverified:
+            justification = f"{justification} {unverified}"
+            exposure = llm_proposal.get("E")
+            if mode == "deterministic_fallback" and any(
+                str(e).startswith("agent1_resource") for e in exposure.get("evidences") or []
+            ):
+                exposure["justification"] = f"{exposure['justification']} {unverified}"
 
         control_context = None
         if item_type == "FINDING":
