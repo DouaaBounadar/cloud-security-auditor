@@ -6,10 +6,13 @@ import contextlib
 import copy
 import gc
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from agents.agent1_cartographe import normalize_resource, protect_sensitive_values
 from agents.agent2_analyste import _diff_properties, detect_drift, import_prowler_findings, normalize_prowler_finding
 from database import approve_baseline, get_connection, init_db, save_cartography_result
 
@@ -501,6 +504,116 @@ class TestAgent2IamObservation(unittest.TestCase):
                 stored = [r["id"] for r in conn.execute("SELECT id FROM findings")]
             self.assertEqual([f["id"] for f in imported["findings"]], stored)
             gc.collect()
+
+
+KEY = "cle-de-test-locale-0123456789abcdef"
+SECRET_OLD = "EXTERNAL-ID-ANCIEN-EN-CLAIR"
+SECRET_NEW = "EXTERNAL-ID-NOUVEAU-EN-CLAIR"
+
+
+@contextlib.contextmanager
+def _key(value: str | None):
+    with patch.dict(os.environ):
+        os.environ.pop("IAM_FINGERPRINT_KEY", None)
+        if value is not None:
+            os.environ["IAM_FINGERPRINT_KEY"] = value
+        yield
+
+
+def _role(secret: str, action: str = "sts:AssumeRole", *, encoded: bool = False) -> dict:
+    trust = {"Statement": [{"Effect": "Allow", "Action": action,
+                            "Condition": {"StringEquals": {"sts:ExternalId": secret}}}]}
+    return normalize_resource(
+        service="iam", resource_type="AWS::IAM::Role", resource={}, resource_id="AROAEXEMPLE", region=None,
+        account_id="123456789012", arn="arn:aws:iam::123456789012:role/app",
+        properties={"RoleName": "app", "AssumeRolePolicyDocument": json.dumps(trust) if encoded else trust})
+
+
+def _protected(resource: dict, key: str | None = KEY) -> dict:
+    """Ressource telle qu'un scan actuel la produit."""
+    with _key(key):
+        return dict(resource, properties=protect_sensitive_values(resource["properties"]))
+
+
+class TestAgent2SensitiveValues(unittest.TestCase):
+    """Une ancienne référence en clair ne doit rien faire fuiter par les dérives."""
+
+    def _drift(self, baseline: list, current: list, key: str | None = KEY):
+        from ui.service import history
+
+        with tempfile.TemporaryDirectory() as tmp_dir, _key(key):
+            db_path = Path(tmp_dir) / "s.db"
+
+            def save(resources):
+                return save_cartography_result(
+                    {"scan_metadata": {"status": "COMPLETED"},
+                     "service_statuses": {"iam": {"status": "COMPLETED", "operations": []}},
+                     "resources": resources}, db_path=db_path)
+
+            old = save(baseline)
+            approve_baseline(old["snapshot_id"], approved_by="tester", db_path=db_path)
+            new = save(current)
+            result = detect_drift(new["run_id"], new["snapshot_id"], db_path=db_path)
+            with contextlib.closing(get_connection(db_path)) as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM drifts")]
+                stored = [r[0] for r in conn.execute(
+                    "SELECT properties_json FROM resources WHERE snapshot_id = ?", (old["snapshot_id"],))]
+            with patch.dict(os.environ, {"DATABASE_PATH": str(db_path)}):
+                shown = history({"id": new["run_id"], "snapshot_id": new["snapshot_id"]})
+            gc.collect()
+
+        # Tout ce qui vient des dérives : résultat, table et section affichée par l'interface.
+        exposed = json.dumps([result, rows, shown["agent2"]], ensure_ascii=False, default=str)
+        self.assertNotIn(SECRET_OLD, exposed)
+        self.assertNotIn(SECRET_NEW, exposed)
+        self.stored_baseline = "".join(stored)
+        self.shown_inventory = json.dumps(shown["agent1"], ensure_ascii=False)
+        return result
+
+    def test_unchanged_role_is_not_a_drift(self) -> None:
+        for encoded in (False, True):
+            with self.subTest(encoded=encoded):
+                result = self._drift([_role(SECRET_OLD, encoded=encoded)], [_protected(_role(SECRET_OLD))])
+                self.assertEqual(result["drifts"], [])
+                self.assertNotIn("message", result)
+                self.assertIn(SECRET_OLD, self.stored_baseline)  # ancienne donnée non modifiée
+                self.assertNotIn(SECRET_OLD, self.shown_inventory)  # inventaire du scan protégé
+
+    def test_removed_role_is_reported_without_the_value(self) -> None:
+        result = self._drift([_role(SECRET_OLD)], [])
+        self.assertEqual([d["change_type"] for d in result["drifts"]], ["REMOVED"])
+        self.assertIn("hmac-sha256:", json.dumps(result["drifts"]))
+
+    def test_added_role_from_a_clear_snapshot_is_protected(self) -> None:
+        result = self._drift([], [_role(SECRET_NEW)])
+        self.assertEqual([d["change_type"] for d in result["drifts"]], ["ADDED"])
+
+    def test_changed_value_is_detected_with_a_key(self) -> None:
+        result = self._drift([_role(SECRET_OLD)], [_protected(_role(SECRET_NEW))])
+        self.assertEqual([list(d["diff"]) for d in result["drifts"]], [["AssumeRolePolicyDocument"]])
+
+    def test_protected_values_are_not_hashed_twice(self) -> None:
+        once = _protected(_role(SECRET_OLD))
+        self.assertEqual(_protected(once)["properties"], once["properties"])
+        self.assertEqual(_protected(once, None)["properties"], once["properties"])
+        self.assertEqual(self._drift([once], [once])["drifts"], [])
+        # Empreintes déjà stockées : la comparaison reste exacte même sans clé chargée.
+        self.assertEqual(len(self._drift([once], [_protected(_role(SECRET_NEW))], None)["drifts"]), 1)
+
+    def test_without_valid_key_confidentiality_wins_and_is_reported(self) -> None:
+        for key in (None, "trop-courte"):
+            with self.subTest(key=key):
+                # Valeur modifiée : indétectable, et signalé comme tel.
+                changed = self._drift([_role(SECRET_OLD)], [_protected(_role(SECRET_NEW), None)], key)
+                self.assertEqual(changed["drifts"], [])
+                self.assertIn("Détection dégradée", changed["message"])
+                # Le reste du document reste comparé.
+                other = self._drift([_role(SECRET_OLD)], [_protected(_role(SECRET_OLD, "sts:TagSession"), None)], key)
+                self.assertEqual(len(other["drifts"]), 1)
+                # Scan avec clé comparé sans clé : fausse dérive possible, jamais de fuite.
+                mixed = self._drift([_role(SECRET_OLD)], [_protected(_role(SECRET_OLD))], key)
+                self.assertEqual(len(mixed["drifts"]), 1)
+                self.assertIn("Détection dégradée", mixed["message"])
 
 
 if __name__ == "__main__":

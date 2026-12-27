@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agents.agent1_cartographe import contains_masked_value, protect_sensitive_values
 from database import (
     GLOBAL_SERVICES,
     get_active_baseline,
@@ -226,6 +227,12 @@ def detect_drift(
 
     baseline_resources = get_snapshot_resources(baseline["snapshot_id"], db_path=db_path)
     current_resources = get_snapshot_resources(snapshot_id, db_path=db_path)
+    # Protection avant toute comparaison : une ancienne référence peut contenir des
+    # valeurs en clair, qui ne doivent entrer dans aucune dérive. La base n'est pas modifiée.
+    degraded = False
+    for resource in (*baseline_resources, *current_resources):
+        resource["properties"] = protect_sensitive_values(resource.get("properties") or {})
+        degraded = degraded or contains_masked_value(resource["properties"])
 
     base_map = {_resource_key(r): r for r in baseline_resources}
     curr_map = {_resource_key(r): r for r in current_resources}
@@ -364,6 +371,11 @@ def detect_drift(
         messages.append(
             f"Non évalué : {len(skipped_properties)} propriété(s) et {skipped_resources} politique(s) AWS, "
             "faute d'observation dans la référence ou dans ce scan."
+        )
+    if degraded:
+        messages.append(
+            "Détection dégradée : des valeurs sensibles sont masquées faute de clé IAM_FINGERPRINT_KEY "
+            "valide ; leurs changements peuvent passer inaperçus ou signaler une fausse dérive."
         )
     if messages:
         result["message"] = " ".join(messages)

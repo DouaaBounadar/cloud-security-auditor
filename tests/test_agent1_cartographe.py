@@ -1,5 +1,7 @@
 import contextlib
 import gc
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -18,6 +20,11 @@ from agents.agent1_cartographe import (
     run_cartography,
 )
 from agents.agent2_analyste import detect_drift
+from agents.agent3_evaluateur import (
+    _build_resource_index,
+    _minimize_context_for_llm,
+    _prepare_context,
+)
 from database import (
     approve_baseline,
     get_connection,
@@ -252,8 +259,36 @@ DETAIL_KEYS = ("AttachedPolicies", "InlinePolicies", "PermissionsBoundary", "Gro
 UNAVAILABLE = {"_collection_status": "UNAVAILABLE"}
 
 
+EXTERNAL_ID = "external-id-tres-secret"
+REFERER = "https://secret-referer.example"
+BUCKET_ARN = "arn:aws:s3:::bucket-paie-confidentiel"
+HMAC_KEY = "cle-de-test-locale-0123456789abcdef"
+
+
+def _document(*actions: str, sid: str = SECRET) -> dict:
+    return {"Version": "2012-10-17", "Id": SECRET, "Statement": [{
+        "Sid": sid, "Effect": "Allow", "Action": list(actions or ("s3:PutObject", "s3:GetObject")),
+        "Resource": BUCKET_ARN,
+        "Condition": {"StringEquals": {"aws:Referer": [REFERER], "sts:ExternalId": EXTERNAL_ID}}}]}
+
+
+def _trust(external_id: str | None = EXTERNAL_ID) -> dict:
+    statement = {"Effect": "Allow", "Principal": {"AWS": f"{ACCOUNT_ARN}:root"}, "Action": "sts:AssumeRole"}
+    if external_id:
+        statement["Condition"] = {"StringEquals": {"sts:ExternalId": external_id}}
+    return {"Version": "2012-10-17", "Statement": [statement]}
+
+
+def _local_policy(document: dict | None = None) -> dict:
+    default = {"VersionId": "v2", "IsDefaultVersion": True}
+    if document is not None:
+        default["Document"] = document
+    old = {"VersionId": "v1", "IsDefaultVersion": False, "Document": _document("ec2:AncienneVersion")}
+    return {"Arn": BOUNDARY_ARN, "PolicyVersionList": [old, default]}
+
+
 def _inline(*names: str) -> list:
-    return [{"PolicyName": name, "PolicyDocument": {"Statement": [{"Sid": SECRET}]}} for name in names]
+    return [{"PolicyName": name, "PolicyDocument": _document()} for name in names]
 
 
 def _attached(*arns: str) -> list:
@@ -274,7 +309,8 @@ def _detail_pages() -> list:
     group = {"Arn": GROUP_ARN, "AttachedManagedPolicies": _attached(ADMIN_ARN), "GroupPolicyList": _inline("g")}
     return [
         {"UserDetailList": [user], "IsTruncated": True, "Marker": "page-2"},
-        {"RoleDetailList": [role], "GroupDetailList": [group], "IsTruncated": False},
+        {"RoleDetailList": [role], "GroupDetailList": [group], "Policies": [_local_policy(_document())],
+         "IsTruncated": False},
     ]
 
 
@@ -300,23 +336,36 @@ class RecordingClient(FakeClient):
 
 
 class Agent1DetailedIamTests(unittest.TestCase):
-    def _client(self, pages: list | None = None, details: Any = None) -> RecordingClient:
+    def _client(
+        self, pages: list | None = None, details: Any = None, trust: dict | None = None,
+        get_policy: Any = None, version: Any = None,
+    ) -> RecordingClient:
         pages = pages if pages is not None else _detail_pages()
         base = successful_iam_client()
         base.paginators.update({
             "list_users": [{"Users": [{"UserId": "AIDA1", "UserName": "alice", "Arn": USER_ARN}]}],
-            "list_roles": [{"Roles": [{"RoleId": "AROA1", "RoleName": "app", "Arn": ROLE_ARN}]}],
+            "list_roles": [{"Roles": [{"RoleId": "AROA1", "RoleName": "app", "Arn": ROLE_ARN,
+                                      **({"AssumeRolePolicyDocument": trust} if trust else {})}]}],
+            "list_policies": [{"Policies": [{"PolicyId": "ANPA1", "PolicyName": "boundary", "Arn": BOUNDARY_ARN}]}],
             "list_groups": [{"Groups": [{"GroupId": "AGPA1", "GroupName": "dev", "Arn": GROUP_ARN}]}],
         })
         by_marker = dict(zip((None, "page-2"), pages))
         base.responses["get_account_authorization_details"] = details or (
             lambda **kwargs: by_marker[kwargs.get("Marker")]
         )
+        base.responses["get_policy"] = get_policy or {"Policy": {
+            "Arn": ADMIN_ARN, "PolicyName": "AdministratorAccess", "Path": "/", "DefaultVersionId": "v7",
+            "AttachmentCount": 3}}
+        base.responses["get_policy_version"] = version or (
+            lambda **kwargs: {"PolicyVersion": {"VersionId": kwargs["VersionId"], "Document": _document("*")}})
         return RecordingClient(base.responses, base.paginators)
 
-    def _scan(self, client: RecordingClient, flag: str | None = "true") -> dict:
+    def _scan(self, client: RecordingClient, flag: str | None = "true", key: str | None = HMAC_KEY) -> dict:
         with patch.dict(os.environ):
             os.environ.pop("IAM_DETAILED_COLLECTION", None)
+            os.environ.pop("IAM_FINGERPRINT_KEY", None)
+            if key is not None:
+                os.environ["IAM_FINGERPRINT_KEY"] = key
             if flag is not None:
                 os.environ["IAM_DETAILED_COLLECTION"] = flag
             return run_cartography(session=fake_session({"iam": client}), services=["iam"])
@@ -338,12 +387,12 @@ class Agent1DetailedIamTests(unittest.TestCase):
         result = self._scan(self._client())
         user = self._properties(result, "AWS::IAM::User")
         self.assertEqual(user["AttachedPolicies"], sorted([ADMIN_ARN, BOUNDARY_ARN]))
-        self.assertEqual(user["InlinePolicies"], [{"PolicyName": "a-inline"}, {"PolicyName": "z-inline"}])
+        self.assertEqual([p["PolicyName"] for p in user["InlinePolicies"]], ["a-inline", "z-inline"])
         self.assertEqual(user["PermissionsBoundary"], BOUNDARY_ARN)
         self.assertEqual(user["GroupNames"], ["dev", "ops"])
         group = self._properties(result, "AWS::IAM::Group")
         self.assertEqual(group["AttachedPolicies"], [ADMIN_ARN])
-        self.assertEqual(group["InlinePolicies"], [{"PolicyName": "g"}])
+        self.assertEqual([p["PolicyName"] for p in group["InlinePolicies"]], ["g"])
         self.assertNotIn("PermissionsBoundary", group)
         self.assertNotIn("GroupNames", group)
 
@@ -353,7 +402,7 @@ class Agent1DetailedIamTests(unittest.TestCase):
         self.assertIsNone(role["PermissionsBoundary"])
         self.assertNotIn("GroupNames", role)
 
-    def test_inline_documents_are_never_kept_logged_or_stored(self) -> None:
+    def test_sid_and_document_id_are_never_kept_logged_or_stored(self) -> None:
         with self.assertNoLogs("agents.agent1_cartographe", level="DEBUG"):
             result = self._scan(self._client())
         self.assertNotIn(SECRET, json.dumps(result))
@@ -423,7 +472,7 @@ class Agent1DetailedIamTests(unittest.TestCase):
         denied = self._scan(self._client(details=_denied))
         self.assertEqual(denied["service_statuses"]["iam"]["status"], "DENIED")
         self.assertEqual([r["resource_id"] for r in denied["resources"]],
-                         [r["resource_id"] for r in good["resources"]])
+                         [r["resource_id"] for r in good["resources"] if r["resource_id"] != ADMIN_ARN])
         expected = self._properties(good, "AWS::IAM::User")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -447,6 +496,158 @@ class Agent1DetailedIamTests(unittest.TestCase):
         changes = {(d["change_type"], d["resource_type"]): d["diff"] for d in drift["drifts"]}
         self.assertEqual(set(changes), {("REMOVED", "AWS::IAM::Role"), ("MODIFIED", "AWS::IAM::User")})
         self.assertEqual(list(changes[("MODIFIED", "AWS::IAM::User")]), ["Path"])
+
+    @staticmethod
+    def _resource(result: dict, resource_id: str) -> dict:
+        return next(r["properties"] for r in result["resources"] if r["resource_id"] == resource_id)
+
+    def _drift(self, baseline: dict, current: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "d.db"
+            saved = save_cartography_result(baseline, db_path=db_path)
+            approve_baseline(saved["snapshot_id"], approved_by="tester", db_path=db_path)
+            after = save_cartography_result(current, db_path=db_path)
+            drift = detect_drift(after["run_id"], after["snapshot_id"], db_path=db_path)
+            gc.collect()
+        return drift
+
+    def test_managed_and_inline_documents_use_the_default_version(self) -> None:
+        client = self._client()
+        result = self._scan(client)
+        aws = self._resource(result, ADMIN_ARN)
+        self.assertEqual((aws["PolicyName"], aws["DefaultVersionId"]), ("AdministratorAccess", "v7"))
+        self.assertEqual(aws["PolicyDocument"]["Statement"][0]["Action"], ["*"])
+        self.assertNotIn("AttachmentCount", aws)
+        local = self._resource(result, "ANPA1")["PolicyDocument"]
+        self.assertEqual(local["Statement"][0]["Action"], ["s3:GetObject", "s3:PutObject"])
+        self.assertNotIn("AncienneVersion", json.dumps(result))
+        inline = self._properties(result, "AWS::IAM::User")["InlinePolicies"][0]["PolicyDocument"]
+        self.assertEqual(inline, local)
+        # Une seule lecture par politique AWS, même rattachée plusieurs fois.
+        self.assertEqual(client.called.count("get_policy"), 1)
+
+    def test_url_encoded_document_is_decoded(self) -> None:
+        encoded = "%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Deny%22%7D%5D%7D"
+        result = self._scan(self._client(version={"PolicyVersion": {"Document": encoded}}))
+        self.assertEqual(self._resource(result, ADMIN_ARN)["PolicyDocument"], {"Statement": [{"Effect": "Deny"}]})
+
+    def test_sensitive_condition_values_become_hmac_fingerprints(self) -> None:
+        result = self._scan(self._client(trust=_trust()))
+        dump = json.dumps(result)
+        for secret in (EXTERNAL_ID, REFERER, HMAC_KEY):
+            self.assertNotIn(secret, dump)
+        expected = "hmac-sha256:" + hmac.new(HMAC_KEY.encode(), EXTERNAL_ID.encode(), hashlib.sha256).hexdigest()
+        trust = self._properties(result, "AWS::IAM::Role")["AssumeRolePolicyDocument"]
+        self.assertEqual(trust["Statement"][0]["Condition"]["StringEquals"]["sts:ExternalId"], expected)
+        self.assertNotIn(hashlib.sha256(EXTERNAL_ID.encode()).hexdigest(), dump)
+        other = self._scan(self._client(trust=_trust()), key="une-autre-cle-locale-9876543210-zyxwv")
+        self.assertNotIn(expected, json.dumps(other))
+
+    def test_without_key_sensitive_values_are_dropped_everywhere(self) -> None:
+        for flag in ("true", "false"):
+            for key in (None, "", "   "):
+                with self.subTest(flag=flag, key=key):
+                    result = self._scan(self._client(trust=_trust()), flag, key)
+                    dump = json.dumps(result, ensure_ascii=False)
+                    for secret in (EXTERNAL_ID, REFERER, "hmac-sha256:"):
+                        self.assertNotIn(secret, dump)
+                    self.assertIn("IAM_FINGERPRINT_KEY absente", dump)
+
+    def test_short_or_invalid_key_is_refused_without_being_logged(self) -> None:
+        rejected = {
+            "trop courte": "Ab3-" * 7,
+            "répétitive": "a" * 64,
+            "avec espace": "abcdefghij klmnopqrstuvwxyz0123456789",
+            "non ASCII": "é" + "abcdefghijklmnopqrstuvwxyz0123456789",
+        }
+        for label, key in rejected.items():
+            with self.subTest(label):
+                with self.assertLogs("agents.agent1_cartographe", level="DEBUG") as logs:
+                    result = self._scan(self._client(trust=_trust()), key=key)
+                dump = json.dumps(result, ensure_ascii=False) + "\n".join(logs.output)
+                self.assertIn("IAM_FINGERPRINT_KEY refusée", dump)
+                self.assertIn("IAM_FINGERPRINT_KEY absente", dump)
+                for forbidden in (key, EXTERNAL_ID, "hmac-sha256:"):
+                    self.assertNotIn(forbidden, dump)
+
+    def test_valid_key_is_never_logged(self) -> None:
+        with self.assertNoLogs("agents.agent1_cartographe", level="DEBUG"):
+            result = self._scan(self._client(trust=_trust()))
+        self.assertIn("hmac-sha256:", json.dumps(result))
+        self.assertNotIn(HMAC_KEY, json.dumps(result))
+
+    def test_trust_document_without_secret_is_left_unchanged(self) -> None:
+        for flag in ("true", "false"):
+            result = self._scan(self._client(trust=_trust(None)), flag)
+            self.assertEqual(self._properties(result, "AWS::IAM::Role")["AssumeRolePolicyDocument"], _trust(None))
+
+    def test_fingerprints_are_stable_and_reveal_real_changes(self) -> None:
+        first = self._scan(self._client(trust=_trust()))
+        same = self._scan(self._client(trust=_trust()))
+        self.assertEqual(self._drift(first, same)["drifts"], [])
+        changed = self._scan(self._client(trust=_trust("nouvel-external-id")))
+        drifts = self._drift(first, changed)["drifts"]
+        self.assertEqual([list(d["diff"]) for d in drifts], [["AssumeRolePolicyDocument"]])
+        self.assertNotIn("nouvel-external-id", json.dumps(drifts))
+
+    def test_reordered_lists_and_renamed_sid_are_not_drift(self) -> None:
+        baseline = self._scan(self._client())
+        document = _document("s3:GetObject", "s3:PutObject", sid="autre")
+        pages = _detail_pages()
+        pages[1]["Policies"] = [_local_policy(document)]
+        self.assertEqual(self._drift(baseline, self._scan(self._client(pages)))["drifts"], [])
+
+    def test_policy_without_document_is_unavailable(self) -> None:
+        pages = _detail_pages()
+        pages[0]["UserDetailList"][0]["UserPolicyList"].append({"PolicyName": "sans-document"})
+        pages[1]["Policies"] = [_local_policy(None)]
+        result = self._scan(self._client(pages, version={"PolicyVersion": {}}))
+        self.assertEqual(self._resource(result, "ANPA1")["PolicyDocument"], UNAVAILABLE)
+        self.assertEqual(self._resource(result, ADMIN_ARN)["PolicyDocument"], UNAVAILABLE)
+        self.assertEqual(self._properties(result, "AWS::IAM::User")["InlinePolicies"], UNAVAILABLE)
+        self.assertEqual(self._drift(self._scan(self._client()), result)["drifts"], [])
+
+    def test_denied_aws_policy_is_kept_without_false_drift(self) -> None:
+        good = self._scan(self._client())
+        for operation in ("get_policy", "version"):
+            with self.subTest(operation=operation):
+                denied = self._scan(self._client(**{operation: _denied}))
+                self.assertEqual(self._resource(denied, ADMIN_ARN)["PolicyDocument"], UNAVAILABLE)
+                self.assertEqual(denied["scan_metadata"]["status"], "PARTIAL")
+                for baseline, current in ((good, denied), (denied, good)):
+                    self.assertEqual(self._drift(baseline, current)["drifts"], [])
+
+    def test_denied_details_mark_local_documents_unavailable(self) -> None:
+        client = self._client(details=_denied)
+        result = self._scan(client)
+        self.assertEqual(self._resource(result, "ANPA1")["PolicyDocument"], UNAVAILABLE)
+        self.assertNotIn("get_policy", client.called)
+
+    def test_disabled_collects_no_document(self) -> None:
+        client = self._client()
+        result = self._scan(client, "false")
+        self.assertNotIn("get_policy", client.called)
+        self.assertNotIn("PolicyDocument", json.dumps(result))
+
+    def test_unreadable_version_response_is_not_logged(self) -> None:
+        def broken(**_kwargs: Any) -> Any:
+            raise ValueError(EXTERNAL_ID)
+
+        self.assertNotIn(EXTERNAL_ID, json.dumps(self._scan(self._client(version=broken))))
+
+    def test_documents_and_secrets_never_reach_the_llm_context(self) -> None:
+        result = self._scan(self._client(trust=_trust()))
+        index = _build_resource_index(result["resources"])
+        for resource in result["resources"]:
+            item = {"id": 1, "rule_id": "iam_x", "severity": "HIGH", "resource_id": resource["arn"]}
+            drift = {"id": 2, "resource_id": resource["arn"], "change_type": "ADDED",
+                     "diff_json": json.dumps({"before": None, "after": resource["properties"]})}
+            for kind, event in (("FINDING", item), ("DRIFT", drift)):
+                context = _prepare_context(kind, event, index, {}, {})
+                sent = json.dumps(_minimize_context_for_llm(context, index)[0])
+                for forbidden in (BUCKET_ARN, EXTERNAL_ID, REFERER, "hmac-sha256", SECRET, "Statement",
+                                  "PolicyDocument", "123456789012"):
+                    self.assertNotIn(forbidden, sent)
 
     def test_only_read_operations_are_called(self) -> None:
         client = self._client()

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import unquote
 from uuid import uuid4
 
 import boto3
@@ -331,57 +335,250 @@ def _iam_detailed_collection_enabled() -> bool:
 	return os.getenv("IAM_DETAILED_COLLECTION", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _iam_relations(raw: Mapping[str, Any], inline_key: str, keys: Sequence[str]) -> dict[str, Any]:
-	"""Extrait les seules relations ; le contenu des politiques inline n'est pas lu."""
+# Clés de condition dont la valeur peut être un secret (partie située après « : »).
+_SENSITIVE_CONDITION_NAMES = ("referer", "externalid", "secret", "token", "password")
+_NO_KEY_MARKER = "[masqué : IAM_FINGERPRINT_KEY absente]"
+_FINGERPRINT_FORMAT = re.compile(r"hmac-sha256:[0-9a-f]{64}")
+_DOCUMENT_KEYS = frozenset({"AssumeRolePolicyDocument", "PolicyDocument"})
+
+
+# Clé acceptée : 32 caractères ASCII imprimables au moins, sans espace, non répétitive.
+_MIN_KEY_LENGTH = 32
+_MIN_KEY_DISTINCT_CHARACTERS = 10
+
+
+def _fingerprint_key() -> bytes | None:
+	"""Clé HMAC locale ; absente ou refusée, les valeurs sensibles sont supprimées."""
+	value = os.getenv("IAM_FINGERPRINT_KEY", "").strip()
+	if not value:
+		return None
+	if (
+		len(value) < _MIN_KEY_LENGTH
+		or len(set(value)) < _MIN_KEY_DISTINCT_CHARACTERS
+		or any(not "!" <= character <= "~" for character in value)
+	):
+		# Ni la clé ni sa longueur ne sont journalisées.
+		LOGGER.warning("IAM_FINGERPRINT_KEY refusée (trop courte ou invalide) : valeurs sensibles masquées")
+		return None
+	return value.encode("utf-8")
+
+
+def _is_sensitive_condition_key(key: Any) -> bool:
+	_, separator, name = str(key).partition(":")
+	return bool(separator) and any(part in name.lower() for part in _SENSITIVE_CONDITION_NAMES)
+
+
+def _fingerprint(value: Any, key: bytes | None) -> Any:
+	"""HMAC-SHA256 de chaque valeur ; sans clé, la valeur est simplement supprimée."""
+	if isinstance(value, list):
+		return [_fingerprint(item, key) for item in value]
+	if isinstance(value, dict):
+		return {name: _fingerprint(item, key) for name, item in value.items()}
+	# Valeur déjà protégée : jamais d'empreinte d'empreinte.
+	if isinstance(value, str) and (value == _NO_KEY_MARKER or _FINGERPRINT_FORMAT.fullmatch(value)):
+		return value
+	if key is None:
+		return _NO_KEY_MARKER
+	text = value if isinstance(value, str) else json.dumps(value, default=str)
+	return "hmac-sha256:" + hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _redact_sensitive(node: Any, key: bytes | None) -> Any:
+	if isinstance(node, dict):
+		return {
+			name: _fingerprint(value, key) if _is_sensitive_condition_key(name) else _redact_sensitive(value, key)
+			for name, value in node.items()
+		}
+	if isinstance(node, list):
+		return [_redact_sensitive(item, key) for item in node]
+	return node
+
+
+def _decode_document(document: Any) -> dict[str, Any] | None:
+	"""Boto3 décode les documents IAM ; une chaîne encodée est aussi acceptée."""
+	if isinstance(document, str):
+		try:
+			document = json.loads(unquote(document))
+		except ValueError:
+			return None
+	return document if isinstance(document, dict) else None
+
+
+def _canonical(node: Any) -> Any:
+	"""Trie les listes : leur ordre n'a pas de sens dans une politique IAM."""
+	if isinstance(node, dict):
+		return {name: _canonical(value) for name, value in node.items()}
+	if isinstance(node, list):
+		return sorted((_canonical(item) for item in node), key=lambda item: json.dumps(item, sort_keys=True, default=str))
+	return node
+
+
+def _decode_embedded_documents(node: Any) -> Any:
+	"""Un document stocké sous forme de chaîne est décodé ; illisible, il n'est pas conservé."""
+	if isinstance(node, list):
+		return [_decode_embedded_documents(item) for item in node]
+	if not isinstance(node, dict):
+		return node
+	result = {}
+	for name, value in node.items():
+		if name in _DOCUMENT_KEYS and isinstance(value, str):
+			decoded = _decode_document(value)
+			value = decoded if decoded is not None else dict(UNAVAILABLE_PROPERTY)
+		result[name] = _decode_embedded_documents(value)
+	return result
+
+
+def protect_sensitive_values(value: Any) -> Any:
+	"""Copie de ``value`` sans valeur de condition sensible en clair (même clé que la collecte)."""
+	return _redact_sensitive(_decode_embedded_documents(value), _fingerprint_key())
+
+
+def contains_masked_value(value: Any) -> bool:
+	"""Vrai si une valeur a été supprimée faute de clé : ses changements sont invisibles."""
+	return _NO_KEY_MARKER in json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _protected_policy_document(document: Any, key: bytes | None) -> dict[str, Any] | None:
+	"""Document prêt à être conservé : sans Sid ni Id, secrets remplacés, ordre stable."""
+	decoded = _decode_document(document)
+	if decoded is None:
+		return None
+	decoded = {name: value for name, value in decoded.items() if name != "Id"}
+	statements = decoded.get("Statement")
+	strip = lambda s: {n: v for n, v in s.items() if n != "Sid"} if isinstance(s, dict) else s
+	if statements is not None:
+		decoded["Statement"] = [strip(s) for s in statements] if isinstance(statements, list) else strip(statements)
+	return _canonical(_redact_sensitive(decoded, key))
+
+
+def _protected_trust_document(document: Any, key: bytes | None) -> Any:
+	"""Document de confiance inchangé, sauf s'il contient une valeur sensible."""
+	decoded = _decode_document(document)
+	if decoded is None:
+		return dict(UNAVAILABLE_PROPERTY)
+	protected = _redact_sensitive(decoded, key)
+	return document if protected == decoded else protected
+
+
+def _sanitized(callback: Callable[[], Any]) -> Any:
+	"""Une erreur hors AWS est réduite à son type : aucun extrait de réponse n'est journalisé."""
+	try:
+		return callback()
+	except ClientError:
+		raise
+	except Exception as exc:
+		raise RuntimeError(f"IAM policy data unreadable ({type(exc).__name__})") from None
+
+
+def _iam_relations(
+	raw: Mapping[str, Any], inline_key: str, keys: Sequence[str], fingerprint_key: bytes | None
+) -> dict[str, Any]:
+	"""Relations d'une identité, avec ses politiques inline protégées."""
+	inline = [
+		{"PolicyName": policy["PolicyName"],
+		 "PolicyDocument": _protected_policy_document(policy.get("PolicyDocument"), fingerprint_key)}
+		for policy in sorted(raw.get(inline_key, []), key=lambda item: item["PolicyName"])
+	]
+	# Un seul document illisible rend toute la liste inconnue : pas de comparaison partielle.
+	if any(policy["PolicyDocument"] is None for policy in inline):
+		inline = dict(UNAVAILABLE_PROPERTY)
 	relations = {
 		"AttachedPolicies": sorted(policy["PolicyArn"] for policy in raw.get("AttachedManagedPolicies", [])),
-		"InlinePolicies": [
-			{"PolicyName": name} for name in sorted(policy["PolicyName"] for policy in raw.get(inline_key, []))
-		],
+		"InlinePolicies": inline,
 		"PermissionsBoundary": (raw.get("PermissionsBoundary") or {}).get("PermissionsBoundaryArn"),
 		"GroupNames": sorted(raw.get("GroupList", [])),
 	}
 	return {key: relations[key] for key in keys}
 
 
-def _fetch_iam_relations(client: Any) -> dict[str, dict[str, Any]]:
-	"""Relations par ARN. Une pagination incomplète lève une erreur : rien n'est conservé.
+def _fetch_iam_details(
+	client: Any, fingerprint_key: bytes | None
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+	"""Relations et documents des politiques locales, par ARN.
 
-	Chaque page est réduite dès réception. Les erreurs hors AWS sont remplacées par leur
-	seul type, pour qu'aucun extrait de réponse n'atteigne les journaux ou la base.
+	Une pagination incomplète lève une erreur : rien n'est conservé. Chaque page est
+	protégée dès réception.
 	"""
 	relations: dict[str, dict[str, Any]] = {}
-	request: dict[str, Any] = {"Filter": ["User", "Role", "Group"]}
+	documents: dict[str, Any] = {}
+	request: dict[str, Any] = {"Filter": ["User", "Role", "Group", "LocalManagedPolicy"]}
 	seen_markers: set[str] = set()
-	try:
-		while True:
-			page = client.get_account_authorization_details(**request)
-			for list_key, inline_key, keys in _IAM_DETAIL_LAYOUT.values():
-				for raw in page.get(list_key, []):
-					relations[raw["Arn"]] = _iam_relations(raw, inline_key, keys)
-			if not page.get("IsTruncated"):
-				return relations
-			marker = page.get("Marker")
-			if not marker or marker in seen_markers:
-				raise ValueError("incomplete pagination")
-			seen_markers.add(marker)
-			request["Marker"] = marker
-	except ClientError:
-		raise
-	except Exception as exc:
-		raise RuntimeError(f"IAM authorization details unreadable ({type(exc).__name__})") from None
+	while True:
+		page = client.get_account_authorization_details(**request)
+		for list_key, inline_key, keys in _IAM_DETAIL_LAYOUT.values():
+			for raw in page.get(list_key, []):
+				relations[raw["Arn"]] = _iam_relations(raw, inline_key, keys, fingerprint_key)
+		for raw in page.get("Policies", []):
+			for version in raw.get("PolicyVersionList", []):
+				if version.get("IsDefaultVersion"):
+					documents[raw["Arn"]] = _protected_policy_document(version.get("Document"), fingerprint_key)
+		if not page.get("IsTruncated"):
+			return relations, documents
+		marker = page.get("Marker")
+		if not marker or marker in seen_markers:
+			raise ValueError("incomplete pagination")
+		seen_markers.add(marker)
+		request["Marker"] = marker
+
+
+def _collect_aws_managed_policies(
+	context: _ScanContext, client: Any, relations: Mapping[str, Mapping[str, Any]], fingerprint_key: bytes | None
+) -> None:
+	"""Lit la version par défaut des seules politiques AWS utilisées par une identité."""
+	arns: set[str] = set()
+	for relation in relations.values():
+		boundary = relation.get("PermissionsBoundary")
+		arns.update(relation.get("AttachedPolicies", []))
+		if boundary:
+			arns.add(boundary)
+
+	for arn in sorted(a for a in arns if ":iam::aws:policy/" in a):
+		properties: dict[str, Any] = {"PolicyName": arn.rsplit("/", 1)[-1]}
+		metadata, read = context.call(
+			"iam", "get_policy", lambda arn=arn: _sanitized(lambda: client.get_policy(PolicyArn=arn)["Policy"])
+		)
+		document = None
+		if read:
+			properties.update({k: metadata[k] for k in ("Path", "DefaultVersionId", "UpdateDate") if k in metadata})
+			document, _ = context.call(
+				"iam",
+				"get_policy_version",
+				lambda arn=arn, metadata=metadata: _sanitized(lambda: _protected_policy_document(
+					client.get_policy_version(PolicyArn=arn, VersionId=metadata["DefaultVersionId"])
+					["PolicyVersion"]["Document"],
+					fingerprint_key,
+				)),
+			)
+		else:
+			# Description partielle : les propriétés non lues ne sont pas vues comme supprimées.
+			properties.update(UNAVAILABLE_PROPERTY)
+		properties["PolicyDocument"] = document if document is not None else dict(UNAVAILABLE_PROPERTY)
+		_add_resource(
+			context,
+			service="iam",
+			resource_type="AWS::IAM::ManagedPolicy",
+			raw={},
+			resource_id=arn,
+			properties=properties,
+			region=None,
+			arn=arn,
+		)
 
 
 def _collect_iam_resources(context: _ScanContext) -> None:
 	client = context.client("iam")
 	detailed = _iam_detailed_collection_enabled()
+	fingerprint_key = _fingerprint_key()
 	relations: dict[str, dict[str, Any]] = {}
+	documents: dict[str, Any] = {}
 	if detailed:
 		result, succeeded = context.call(
-			"iam", "get_account_authorization_details", lambda: _fetch_iam_relations(client)
+			"iam",
+			"get_account_authorization_details",
+			lambda: _sanitized(lambda: _fetch_iam_details(client, fingerprint_key)),
 		)
 		if succeeded:
-			relations = result
+			relations, documents = result
 			context.set_operation_count("iam", "get_account_authorization_details", len(relations))
 	collections = (
 		("list_users", "Users", "AWS::IAM::User", "UserId", "Arn"),
@@ -413,6 +610,14 @@ def _collect_iam_resources(context: _ScanContext) -> None:
 				)
 				if key in raw
 			}
+			# Toujours appliqué : un ExternalId ne doit jamais être conservé en clair.
+			if "AssumeRolePolicyDocument" in properties:
+				properties["AssumeRolePolicyDocument"] = _protected_trust_document(
+					properties["AssumeRolePolicyDocument"], fingerprint_key
+				)
+			if detailed and resource_type == "AWS::IAM::ManagedPolicy":
+				document = documents.get(raw.get(arn_key))
+				properties["PolicyDocument"] = document if document is not None else dict(UNAVAILABLE_PROPERTY)
 			if detailed and resource_type in _IAM_DETAIL_LAYOUT:
 				found = relations.get(raw.get(arn_key))
 				# Lecture refusée ou entité absente : inconnu, jamais « aucune politique ».
@@ -430,6 +635,9 @@ def _collect_iam_resources(context: _ScanContext) -> None:
 				region=None,
 				arn=raw.get(arn_key),
 			)
+
+	if detailed:
+		_collect_aws_managed_policies(context, client, relations, fingerprint_key)
 
 	password_policy, succeeded = context.call(
 		"iam",
