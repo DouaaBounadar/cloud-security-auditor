@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agents.agent2_analyste import detect_drift, import_prowler_findings, normalize_prowler_finding
+from agents.agent2_analyste import _diff_properties, detect_drift, import_prowler_findings, normalize_prowler_finding
 from database import approve_baseline, get_connection, init_db, save_cartography_result
 
 
@@ -352,6 +352,36 @@ class TestAgent2Analyste(unittest.TestCase):
             self.assertEqual(details["status_detail"], record["status_detail"])
             self.assertEqual(details["ocsf_raw"], record)
             gc.collect()
+
+    def test_login_activity_alone_is_not_a_drift(self) -> None:
+        def user(last_used: str, status: str = "Active") -> dict:
+            return {
+                "UserName": "alice",
+                "PasswordLastUsed": last_used,
+                "AccessKeys": [{"Status": status, "AccessKeyLastUsed": {"LastUsedDate": last_used}}],
+            }
+
+        before, after = "2026-12-01T08:00:00Z", "2026-12-27T09:30:00Z"
+        self.assertEqual(_diff_properties(user(before), user(after)), {})
+        # Première connexion : la date apparaît, sans autre changement.
+        self.assertEqual(
+            _diff_properties({"UserName": "alice"}, {"UserName": "alice", "PasswordLastUsed": after}), {}
+        )
+
+    def test_real_changes_remain_detected_next_to_login_activity(self) -> None:
+        def user(path: str, last_used: str, status: str) -> dict:
+            return {
+                "Path": path,
+                "PasswordLastUsed": last_used,
+                "AccessKeys": [{"Status": status, "AccessKeyLastUsed": {"LastUsedDate": last_used}}],
+            }
+
+        changes = _diff_properties(
+            user("/", "2026-12-01T08:00:00Z", "Inactive"),
+            user("/admins/", "2026-12-27T09:30:00Z", "Active"),
+        )
+        self.assertEqual(sorted(changes), ["AccessKeys", "Path"])
+        self.assertEqual(changes["AccessKeys"]["after"], [{"Status": "Active"}])
 
 
 if __name__ == "__main__":

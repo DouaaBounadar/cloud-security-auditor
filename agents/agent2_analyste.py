@@ -34,6 +34,9 @@ VOLATILE_PROPERTY_KEYS = frozenset(
         "StopLoggingTime",
         "TimeLoggingStarted",
         "TimeLoggingStopped",
+        # Activité IAM : une simple connexion ne change pas la configuration.
+        "PasswordLastUsed",
+        "AccessKeyLastUsed",
     }
 )
 
