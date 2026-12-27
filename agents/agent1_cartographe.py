@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -311,8 +312,77 @@ def _configured_regions(regions: Sequence[str] | None, session: Any) -> list[str
 	return [configured_region] if configured_region else []
 
 
+# Type IAM -> (liste de la réponse, liste des politiques inline, propriétés de relation).
+_IAM_DETAIL_LAYOUT = {
+	"AWS::IAM::User": (
+		"UserDetailList", "UserPolicyList",
+		("AttachedPolicies", "InlinePolicies", "PermissionsBoundary", "GroupNames"),
+	),
+	"AWS::IAM::Role": (
+		"RoleDetailList", "RolePolicyList",
+		("AttachedPolicies", "InlinePolicies", "PermissionsBoundary"),
+	),
+	"AWS::IAM::Group": ("GroupDetailList", "GroupPolicyList", ("AttachedPolicies", "InlinePolicies")),
+}
+
+
+def _iam_detailed_collection_enabled() -> bool:
+	"""Collecte facultative, désactivée tant qu'elle n'est pas demandée explicitement."""
+	return os.getenv("IAM_DETAILED_COLLECTION", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _iam_relations(raw: Mapping[str, Any], inline_key: str, keys: Sequence[str]) -> dict[str, Any]:
+	"""Extrait les seules relations ; le contenu des politiques inline n'est pas lu."""
+	relations = {
+		"AttachedPolicies": sorted(policy["PolicyArn"] for policy in raw.get("AttachedManagedPolicies", [])),
+		"InlinePolicies": [
+			{"PolicyName": name} for name in sorted(policy["PolicyName"] for policy in raw.get(inline_key, []))
+		],
+		"PermissionsBoundary": (raw.get("PermissionsBoundary") or {}).get("PermissionsBoundaryArn"),
+		"GroupNames": sorted(raw.get("GroupList", [])),
+	}
+	return {key: relations[key] for key in keys}
+
+
+def _fetch_iam_relations(client: Any) -> dict[str, dict[str, Any]]:
+	"""Relations par ARN. Une pagination incomplète lève une erreur : rien n'est conservé.
+
+	Chaque page est réduite dès réception. Les erreurs hors AWS sont remplacées par leur
+	seul type, pour qu'aucun extrait de réponse n'atteigne les journaux ou la base.
+	"""
+	relations: dict[str, dict[str, Any]] = {}
+	request: dict[str, Any] = {"Filter": ["User", "Role", "Group"]}
+	seen_markers: set[str] = set()
+	try:
+		while True:
+			page = client.get_account_authorization_details(**request)
+			for list_key, inline_key, keys in _IAM_DETAIL_LAYOUT.values():
+				for raw in page.get(list_key, []):
+					relations[raw["Arn"]] = _iam_relations(raw, inline_key, keys)
+			if not page.get("IsTruncated"):
+				return relations
+			marker = page.get("Marker")
+			if not marker or marker in seen_markers:
+				raise ValueError("incomplete pagination")
+			seen_markers.add(marker)
+			request["Marker"] = marker
+	except ClientError:
+		raise
+	except Exception as exc:
+		raise RuntimeError(f"IAM authorization details unreadable ({type(exc).__name__})") from None
+
+
 def _collect_iam_resources(context: _ScanContext) -> None:
 	client = context.client("iam")
+	detailed = _iam_detailed_collection_enabled()
+	relations: dict[str, dict[str, Any]] = {}
+	if detailed:
+		result, succeeded = context.call(
+			"iam", "get_account_authorization_details", lambda: _fetch_iam_relations(client)
+		)
+		if succeeded:
+			relations = result
+			context.set_operation_count("iam", "get_account_authorization_details", len(relations))
 	collections = (
 		("list_users", "Users", "AWS::IAM::User", "UserId", "Arn"),
 		("list_roles", "Roles", "AWS::IAM::Role", "RoleId", "Arn"),
@@ -343,6 +413,13 @@ def _collect_iam_resources(context: _ScanContext) -> None:
 				)
 				if key in raw
 			}
+			if detailed and resource_type in _IAM_DETAIL_LAYOUT:
+				found = relations.get(raw.get(arn_key))
+				# Lecture refusée ou entité absente : inconnu, jamais « aucune politique ».
+				properties.update(
+					found if found is not None
+					else {key: dict(UNAVAILABLE_PROPERTY) for key in _IAM_DETAIL_LAYOUT[resource_type][2]}
+				)
 			_add_resource(
 				context,
 				service="iam",
