@@ -8,15 +8,20 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from agents.agent2_analyste import import_prowler_findings
+import agents.agent3_evaluateur as agent3
+from agents.agent2_analyste import detect_drift, import_prowler_findings
 from agents.agent3_evaluateur import (
+    _build_correlation_index,
     _build_resource_index,
     _detect_exposure,
+    _minimize_context_for_llm,
     _prepare_context,
     _reconstruct_collection_context,
     _resolve_resource,
     evaluate_run_risks,
+    restore_pseudonyms,
 )
 from agents.agent4_alert_detector import (
     ALERT_INSUFFICIENT_INFORMATION,
@@ -28,7 +33,7 @@ from agents.agent4_alert_detector import (
     ROUTE_NONE,
     detect_alerts,
 )
-from database import get_connection, init_db, save_cartography_result
+from database import approve_baseline, get_connection, init_db, save_cartography_result
 
 
 def _create_temp_run(
@@ -779,6 +784,228 @@ class TestAgent3Evaluateur(unittest.TestCase):
             self.assertEqual(ctx["errors"], [])
             self.assertEqual(ctx["scan_metadata"]["status"], "UNKNOWN")
             gc.collect()
+
+
+ACCOUNT = "123456789012"
+USER_ARN = f"arn:aws:iam::{ACCOUNT}:user/alice.martin"
+ADMIN_ARN = "arn:aws:iam::aws:policy/AdministratorAccess"
+
+
+def _admin_document(action: str = "*") -> dict:
+    return {"Statement": [{"Sid": "SecretSid", "Effect": "Allow", "Action": action, "Resource": "*"}]}
+
+
+def _iam_resources(admin_document) -> list:
+    user = {
+        "resource_id": "AIDASECRETID", "arn": USER_ARN, "resource_type": "AWS::IAM::User", "service": "iam",
+        "region": None, "account_id": ACCOUNT, "collected_at": "2026-12-27T00:00:00Z",
+        "properties": {
+            "UserName": "alice.martin",
+            "AttachedPolicies": [ADMIN_ARN],
+            "InlinePolicies": [{"PolicyName": "p", "PolicyDocument": _admin_document("iam:PassRole")}],
+            "PermissionsBoundary": None,
+            "MFADevices": [],
+            "AccessKeys": [{"KeyIdSuffix": "7QXA", "Status": "Active", "CreateDate": "2026-06-01T00:00:00Z",
+                            "AccessKeyLastUsed": {"LastUsedDate": "2026-12-24T00:00:00Z"}}],
+        },
+    }
+    policy = {"resource_id": ADMIN_ARN, "arn": ADMIN_ARN, "resource_type": "AWS::IAM::ManagedPolicy",
+              "service": "iam", "region": None, "account_id": ACCOUNT,
+              "properties": {"PolicyDocument": admin_document}}
+    return [user, policy]
+
+
+def _iam_finding() -> dict:
+    return {
+        "id": 1, "rule_id": "iam_user_mfa_enabled_console_access", "severity": "HIGH", "status_code": "FAIL",
+        "resource_id": USER_ARN, "title": "User has MFA",
+        "details_json": json.dumps({
+            "status_detail": "User alice.martin has no MFA; key AKIAABCDEFGHIJKLMNOP.",
+            "resource_data": {"metadata": {"secret": "PROWLER-METADATA"}},
+        }),
+    }
+
+
+class TestAgent3MinimizedLlmContext(unittest.TestCase):
+    """Rien de sensible ne part vers Gemini ; les services non IAM sont inchangés."""
+
+    def _minimize(self, item_type: str, item: dict, admin_document=None, drifts=None):
+        index = _build_resource_index(_iam_resources(admin_document or _admin_document()))
+        context = _prepare_context(item_type, item, index, drifts or {}, {})
+        minimized, aliases = _minimize_context_for_llm(context, index)
+        return minimized, aliases, json.dumps(minimized, ensure_ascii=False)
+
+    def _assert_nothing_sensitive(self, sent: str) -> None:
+        for forbidden in (ACCOUNT, "alice.martin", "AIDASECRETID", "7QXA", "AKIAABCDEFGHIJKLMNOP",
+                          "PROWLER-METADATA", "SecretSid", "Statement", "PolicyDocument", "resource_data"):
+            self.assertNotIn(forbidden, sent)
+
+    def test_iam_finding_context_is_reduced_to_signals(self) -> None:
+        minimized, aliases, sent = self._minimize("FINDING", _iam_finding())
+        self._assert_nothing_sensitive(sent)
+        resource = minimized["agent1_resource"]
+        self.assertEqual(resource["resource_id"], "resource-1")
+        self.assertEqual(aliases["resource-1"], USER_ARN)
+        self.assertIs(resource["policy_signals"]["allow_all_actions_all_resources"], True)
+        self.assertEqual(resource["policy_signals"]["sensitive_actions"], ["iam:passrole"])
+        self.assertEqual(resource["attached_policy_names"], ["AdministratorAccess"])
+        self.assertEqual(resource["mfa_device_count"], 0)
+        self.assertIs(resource["has_permissions_boundary"], False)
+        self.assertEqual(resource["access_keys"], [{"status": "Active", "age_days": 209, "days_since_last_use": 3}])
+        self.assertIn("effectives", minimized["analysis_limits"][0])
+
+    def test_unread_document_is_unknown_and_never_false(self) -> None:
+        minimized, _, _ = self._minimize("FINDING", _iam_finding(), {"_collection_status": "UNAVAILABLE"})
+        signals = minimized["agent1_resource"]["policy_signals"]
+        self.assertIsNone(signals["allow_all_actions_all_resources"])
+        self.assertEqual(signals["documents_not_read"], 1)
+
+    def test_iam_drift_diffs_are_filtered_too(self) -> None:
+        diff = {"InlinePolicies": {"before": [], "after": [{"PolicyName": "p", "PolicyDocument": _admin_document()}]}}
+        drift = {"id": 2, "resource_id": "AIDASECRETID", "resource_type": "AWS::IAM::User",
+                 "change_type": "MODIFIED", "diff_json": json.dumps(diff)}
+        minimized, _, sent = self._minimize("DRIFT", drift, drifts=_build_correlation_index(
+            [dict(drift, id=3)]))
+        self._assert_nothing_sensitive(sent)
+        self.assertEqual(minimized["event"]["diff"]["changed_properties"], ["InlinePolicies"])
+        self.assertEqual(minimized["event"]["diff"]["after"]["inline_policy_count"], 1)
+        self.assertEqual(len(minimized["correlated_unapproved_drifts"]), 1)
+
+    def test_trust_policy_is_summarized(self) -> None:
+        role = {"resource_id": "AROAX", "arn": f"arn:aws:iam::{ACCOUNT}:role/app", "resource_type": "AWS::IAM::Role",
+                "service": "iam", "account_id": ACCOUNT, "properties": {"AssumeRolePolicyDocument": {"Statement": [
+                    {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::999999999999:root"},
+                     "Action": "sts:AssumeRole"}]}}}
+        index = _build_resource_index([role])
+        context = _prepare_context("FINDING", dict(_iam_finding(), resource_id=role["arn"]), index, {}, {})
+        minimized, _ = _minimize_context_for_llm(context, index)
+        trust = minimized["agent1_resource"]["trust"]
+        self.assertIs(trust["external_account"], True)
+        self.assertIs(trust["public_principal"], False)
+        self.assertNotIn("999999999999", json.dumps(minimized))
+
+    def test_non_iam_context_keeps_only_allowed_fields(self) -> None:
+        context = {"event": {"type": "FINDING", "rule_id": "s3_bucket_public", "resource_id": "paie-docs"},
+                   "agent1_resource": {"service": "s3", "account_id": ACCOUNT, "resource_id": "paie-docs",
+                                       "resource_type": "AWS::S3::Bucket",
+                                       "properties": {"versioning": "Suspended", "note": "owner bob@corp.com",
+                                                      "Tags": [{"Key": "carol", "Value": "dave"}],
+                                                      "public_access_block": {"BlockPublicAcls": False}}},
+                   "missing_data": []}
+        original = json.dumps(context)
+        minimized, _ = _minimize_context_for_llm(context, {})
+        sent = json.dumps(minimized)
+        for forbidden in (ACCOUNT, "bob@corp.com", "paie-docs", "carol", "dave"):
+            self.assertNotIn(forbidden, sent)
+        self.assertEqual(minimized["agent1_resource"]["versioning"], "Suspended")
+        self.assertIs(minimized["agent1_resource"]["public_access_block"]["BlockPublicAcls"], False)
+        self.assertEqual(minimized["event"]["rule_id"], "s3_bucket_public")
+        self.assertEqual(json.dumps(context), original)  # données locales intactes
+
+    def test_run_restores_aliases_and_identifies_the_drift_service(self) -> None:
+        sent: list = []
+
+        def fake_llm(context, **kwargs):
+            sent.append(json.dumps(context))
+            axis = {"score": 4, "evidences": ["resource-1"], "justification": "RESOURCE-1 sans MFA"}
+            return {"G": axis, "E": axis, "I": axis, "global_summary": "Compte resource-1 à vérifier.",
+                    "recommendations": [{"title": "MFA", "solution": "Activer le MFA sur resource-1.",
+                                         "steps": ["Ouvrir resource-1."]}],
+                    "contradictions": [], "uncertainties": []}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "iam.db"
+
+            def save(mfa):
+                user = _iam_resources(_admin_document())[0]
+                user["properties"] = {"UserName": "alice.martin", "MFADevices": mfa}
+                return save_cartography_result(
+                    {"scan_metadata": {"status": "COMPLETED"},
+                     "service_statuses": {"iam": {"status": "COMPLETED", "operations": []}},
+                     "resources": [user]}, db_path=db_path)
+
+            base = save([{"Type": "virtual"}])
+            approve_baseline(base["snapshot_id"], approved_by="tester", db_path=db_path)
+            current = save([])
+            detect_drift(current["run_id"], current["snapshot_id"], db_path=db_path)
+            with patch.object(agent3, "_call_llm_for_gei", fake_llm):
+                result = evaluate_run_risks(current["run_id"], db_path=db_path)
+            gc.collect()
+
+        self.assertNotIn("alice.martin", sent[0])
+        assessment = result["assessments"][0]
+        factors = assessment["factors"]
+        self.assertEqual((factors["G"], factors["E"], factors["I"]), (4, 4, 4))
+        self.assertEqual(factors["service"], "iam")
+        self.assertEqual(factors["resource_type"], "AWS::IAM::User")
+        self.assertIn("alice.martin", assessment["justification"])
+        self.assertNotIn("resource-1", json.dumps(result["assessments"]).lower())
+        self.assertIn("alice.martin", json.dumps(factors["llm_proposal"]["recommendations"]))
+
+
+FREE_TEXTS = (
+    "L'utilisateur carol n'a pas de MFA.",
+    "L’UTILISATRICE CAROL, l’amie d'Amélie O'Brien, possède une clé.",
+    "Le rôle « Equipe-Paie » et le groupe 'equipe_paie' sont trop permissifs ; voir equipe.paie!",
+    "Comptes : carol;dave|frank/grace (heidi) [ivan] {judy}.",
+    "User carol has no MFA. CAROL's key, Carol’s password, c.a.r.o.l, carol_dupont, carol-dupont.",
+    "Owner:\tcarol\ncontact=carol@corp.com; account 1234-5678-9012 / 1234 5678 9012.",
+)
+FORBIDDEN = ("carol", "c.a.r.o.l", "amélie", "brien", "paie", "dave", "frank", "grace", "heidi", "ivan",
+             "judy", "corp.com", "1234", "9012")
+
+
+class TestAgent3Confidentiality(unittest.TestCase):
+    """Aucun texte libre ne part, quelle que soit la langue ou l'écriture du nom."""
+
+    def _sent(self, text: str, resources: list):
+        index = _build_resource_index(resources)
+        finding = {"id": 1, "rule_id": "iam_x", "severity": "HIGH", "status_code": "FAIL",
+                   "resource_id": resources[0]["arn"], "title": text, "framework": text,
+                   "details_json": json.dumps({"description": text, "status_detail": text, "risk_details": text,
+                                               "remediation": {"text": text}, "region": text})}
+        drift = {"id": 2, "resource_id": resources[0]["arn"], "change_type": "MODIFIED",
+                 "diff_json": json.dumps({"Tags": {"before": [], "after": [{text: text}]},
+                                          text: {"before": None, "after": text}})}
+        context = _prepare_context("FINDING", finding, index, _build_correlation_index([drift]),
+                                   _build_correlation_index([dict(finding, id=3)]))
+        minimized, reverse = _minimize_context_for_llm(context, index)
+        return minimized, reverse, json.dumps(minimized, ensure_ascii=False)
+
+    def _user(self, **properties) -> dict:
+        return {"resource_id": "AIDAEXEMPLE000001", "arn": f"arn:aws:iam::{ACCOUNT}:user/equipe-paie/zoe",
+                "resource_type": "AWS::IAM::User", "service": "iam", "account_id": ACCOUNT,
+                "collected_at": "2026-12-27T00:00:00Z",
+                "properties": {"UserName": "zoe", "Path": "/equipe-paie/", "CreateDate": "2026-12-17T00:00:00Z",
+                               "Description": "owner carol", "Tags": [{"Key": "carol", "Value": "paie"}],
+                               **properties}}
+
+    def test_free_text_names_never_leave_in_french_or_english(self) -> None:
+        for text in FREE_TEXTS:
+            with self.subTest(text=text):
+                sent = self._sent(text, [self._user()])[2].lower()
+                for forbidden in (*FORBIDDEN, "zoe", ACCOUNT, "aidaexemple", "2026-12-17"):
+                    self.assertNotIn(forbidden, sent)
+
+    def test_structured_names_are_pseudonymised_and_restorable(self) -> None:
+        user = self._user(GroupNames=["Projet-Atlas", "projet-atlas", "l'équipe.d_été"],
+                          AttachedPolicies=[f"arn:aws:iam::{ACCOUNT}:policy/Atlas-Deploy", ADMIN_ARN])
+        minimized, reverse, sent = self._sent("x", [user])
+        resource = minimized["agent1_resource"]
+        self.assertEqual(resource["group_names"], ["iam-group-1", "iam-group-1", "iam-group-2"])
+        self.assertEqual(resource["attached_policy_names"], ["iam-policy-1", "AdministratorAccess"])
+        self.assertEqual(resource["age_days"], 10)
+        self.assertNotIn("atlas", sent.lower())
+        restored = restore_pseudonyms({"a": ["Iam-Group-2, iam-policy-1's ; iam-group-19 (RESOURCE-1)"]}, reverse)
+        self.assertEqual(restored["a"][0], f"l'équipe.d_été, Atlas-Deploy's ; iam-group-19 ({user['arn']})")
+
+    def test_aws_service_role_names_are_kept(self) -> None:
+        path = "/aws-service-role/support.amazonaws.com/"
+        role = {"resource_id": "AROAEXEMPLE000002", "resource_type": "AWS::IAM::Role", "service": "iam",
+                "arn": f"arn:aws:iam::{ACCOUNT}:role{path}AWSServiceRoleForSupport", "account_id": ACCOUNT,
+                "properties": {"RoleName": "AWSServiceRoleForSupport", "Path": path}}
+        resource = self._sent("x", [role])[0]["agent1_resource"]
+        self.assertEqual((resource["RoleName"], resource["Path"]), ("AWSServiceRoleForSupport", path))
 
 
 if __name__ == "__main__":
