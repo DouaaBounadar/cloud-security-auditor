@@ -31,9 +31,9 @@ Le fichier `.env` reste local et ignoré par Git. Exemple sans secret :
 ```ini
 AWS_ACCESS_KEY_ID=
 AWS_SECRET_ACCESS_KEY=
-AWS_DEFAULT_REGION=eu-west-3
+AWS_DEFAULT_REGION=eu-north-1
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 DATABASE_PATH=data/audit_history.db
 # Facultatifs, désactivés par défaut
 IAM_DETAILED_COLLECTION=0
@@ -44,7 +44,7 @@ IAM_FINGERPRINT_KEY=
 |---|---|
 | `AWS_*` | Accès au compte. Donner uniquement des droits de lecture |
 | `GEMINI_API_KEY` | Active les propositions et la vérification par Gemini |
-| `GEMINI_MODEL` | Modèle utilisé (`MODEL` en repli, `gemini-2.5-flash` par défaut) |
+| `GEMINI_MODEL` | Modèle utilisé (`MODEL` en repli, `gemini-3.5-flash-lite` par défaut) |
 | `DATABASE_PATH` | Autre emplacement de la base |
 | `IAM_DETAILED_COLLECTION` | `1`, `true` ou `yes` : politiques rattachées et inline, groupes, MFA, métadonnées des clés d'accès (jamais leur secret) |
 | `IAM_FINGERPRINT_KEY` | Clé locale (32 caractères au moins, variés) pour les empreintes HMAC des valeurs sensibles. Sans elle, ces valeurs sont masquées |
@@ -66,6 +66,12 @@ Aucun scan ne démarre à l'ouverture.
 **Trois notions à ne pas confondre** : le *niveau* (priorité de traitement), le *statut de collecte* (ce qui a pu être lu) et le *statut de vérification* (solidité de l'évaluation). Un problème peut être grave et non confirmé.
 
 **Prowler** n'est pas lancé par l'application. Produire à part un export OCSF du même compte et le placer dans `data/` avec l'extension `.ocsf.json`. Sans lui, seuls les changements par rapport à la référence sont signalés.
+
+Sur un compte AWS à « Projets » (plan gratuit), seule la région du projet est autorisée (ici `eu-north-1`, Stockholm) ; ailleurs, AWS répond par un refus. Exemple avec l'image Docker, en PowerShell :
+
+```powershell
+python -m dotenv run -- docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION -v "${PWD}/data:/home/prowler/output" toniblyx/prowler:latest aws --region eu-north-1 --service iam s3 ec2 kms cloudwatch awslambda cloudtrail --output-formats json-ocsf --output-directory /home/prowler/output
+```
 
 Les exports et la base peuvent contenir des identifiants de compte, des ARN et des extraits de configuration. Les relire avant tout partage.
 

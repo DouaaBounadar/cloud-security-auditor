@@ -35,7 +35,7 @@ SERVICE_PLAIN = {
     "cloudtrail": "Journal des activités",
 }
 REGIONS = {
-    "eu-west-3": "Paris", "eu-west-1": "Irlande", "eu-central-1": "Francfort",
+    "eu-north-1": "Stockholm", "eu-west-3": "Paris", "eu-west-1": "Irlande", "eu-central-1": "Francfort",
     "eu-south-2": "Espagne", "eu-west-2": "Londres", "us-east-1": "Virginie (États-Unis)",
     "us-west-2": "Oregon (États-Unis)", "ca-central-1": "Canada", "ap-southeast-1": "Singapour",
 }
@@ -257,7 +257,7 @@ def home():
             st.warning("Gemini non configuré : les notes seront calculées sans conseils rédigés")
 
     st.subheader("Que faut-il analyser ?")
-    default_region = os.getenv("AWS_DEFAULT_REGION") or "eu-west-3"
+    default_region = os.getenv("AWS_DEFAULT_REGION") or "eu-north-1"
     region_choices = list(REGIONS) if default_region in REGIONS else [default_region, *REGIONS]
     regions = st.multiselect("Région", region_choices, default=[default_region], key="home_regions",
                              format_func=lambda r: f"{REGIONS.get(r, r)} ({r})")
