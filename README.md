@@ -6,7 +6,7 @@ Projet de fin de module **IA Agentique**, présenté par Bounadar Douaa et encad
 
 C'est un prototype d'aide à la décision, exécuté à la demande. Il n'applique aucune correction, ne surveille pas en continu et ne certifie aucune conformité.
 
-Ce README décrit la version de travail du 27 décembre 2026. Le rapport complet est dans [rapport_final/](rapport_final/).
+Ce README décrit la version de travail du 29 décembre 2026. Le rapport complet est dans [rapport_final+PPT/](rapport_final+PPT/).
 
 ## 1. Installation et lancement
 
@@ -35,7 +35,7 @@ AWS_DEFAULT_REGION=eu-north-1
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-3.5-flash-lite
 DATABASE_PATH=data/audit_history.db
-# Facultatifs, désactivés par défaut
+# Facultatifs, désactivés par défaut (mettre 1 pour la collecte IAM détaillée)
 IAM_DETAILED_COLLECTION=0
 IAM_FINGERPRINT_KEY=
 ```
@@ -51,7 +51,7 @@ IAM_FINGERPRINT_KEY=
 
 ### Utiliser Gemini
 
-Sur la page **Accueil**, Gemini est **activé par défaut dès qu'une clé est présente** ; on peut le désactiver avant le lancement. Les appels partent vers Google en HTTPS, consomment un quota et peuvent échouer (quota, service indisponible).
+Sur la page **Accueil**, Gemini est **activé par défaut dès qu'une clé est présente** ; on peut le désactiver avant le lancement. Les appels partent vers Google en HTTPS, consomment un quota et peuvent échouer (quota, service indisponible). Sur les erreurs 429, 500, 502, 503 et 504, l'Agent 3 réessaie trois fois (après 2, 4 et 8 secondes) avant le calcul de secours ; l'Agent 4 ne réessaie pas.
 
 ## 2. Utilisation
 
@@ -118,7 +118,6 @@ La chaîne est synchrone et son ordre est fixe (`run_full_audit`). Les agents so
 
 Fichiers hors du fonctionnement de l'application :
 
-- `presentation_jury.py` : ancien raccourci vers la vue simplifiée, utilisé par ses tests.
 - `scripts/` : génération d'un rapport antérieur.
 - `test_iam_details.py`, `test_iam_permissions.py` (racine) et `agents/test_openai.py` : essais manuels qui **appellent réellement AWS ou Gemini**. Ne pas les lancer sans le vouloir. `google-genai` ne sert qu'au dernier ; l'application appelle Gemini avec `requests`.
 - `simulator.py` (vide), `rules/` (vide), `agents/*.bak*`, `*.diff` : restes de développement.
@@ -126,6 +125,12 @@ Fichiers hors du fonctionnement de l'application :
 ## 4. Les quatre agents
 
 ### Agent 1 : établir ce qui est visible
+
+Fichier `agents/agent1_cartographe.py`, fonction `run_cartography`. Aucune intelligence artificielle, aucune écriture dans AWS.
+
+- **Entrées** : identifiants AWS du `.env`, services et régions choisis à l'écran.
+- **Logique** : identification du compte (STS), puis un collecteur par service, avec pagination. Chaque appel est isolé : un refus est noté et la collecte continue. Chaque ressource est ramenée au même format (identifiant, ARN, type, service, région, compte, propriétés).
+- **Sorties** : ressources, erreurs, statut par service et par opération, statut global. `orchestrator.py` les enregistre dans SQLite (instantané).
 
 | Service | Lectures |
 |---|---|
@@ -137,12 +142,16 @@ Fichiers hors du fonctionnement de l'application :
 | Lambda | Fonctions |
 | CloudTrail | Pistes, état, sélecteurs d'événements |
 
-Chaque opération garde son résultat. Le statut global vaut `COMPLETED`, `PARTIAL`, `DENIED` ou `ERROR`. Une donnée non lue est marquée indisponible et n'est pas confondue avec « désactivée ». Un inventaire vide n'a de sens qu'après avoir consulté ces statuts.
+Le statut global vaut `COMPLETED`, `PARTIAL`, `DENIED` ou `ERROR`. Une donnée non lue est marquée indisponible et n'est pas confondue avec « désactivée ». Un inventaire vide n'a de sens qu'après avoir consulté ces statuts. La collecte S3 utilise la région du `.env` (`AWS_DEFAULT_REGION`), pas celle choisie à l'écran.
 
 ### Agent 2 : séparer dérive et contrôle
 
-- **Dérive** : les ressources sont appariées par service, type, identifiant et région, puis classées `ADDED`, `REMOVED` ou `MODIFIED`. Les métadonnées volatiles et les propriétés non collectées sont ignorées ; une suppression exige une lecture réussie du service. Sans référence approuvée : `NO_BASELINE`.
-- **Contrôles** : l'export OCSF (tableau JSON ou un objet par ligne) est normalisé. Sans export : `NOT_CONFIGURED`. Les constats d'un autre compte sont ignorés.
+Fichier `agents/agent2_analyste.py`, fonction `run_analysis`. Aucune intelligence artificielle, aucun appel à AWS.
+
+- **Entrées** : instantané de l'Agent 1, référence approuvée, export Prowler facultatif.
+- **Sorties** : tables `drifts` (changements) et `findings` (contrôles).
+- **Dérive** : les ressources sont appariées par service, type, identifiant et région, puis classées `ADDED`, `REMOVED` ou `MODIFIED`. Les métadonnées volatiles et les propriétés non collectées sont ignorées ; une suppression ou un ajout n'est déclaré que si le service avait été lu avec succès. Sans référence approuvée : `NO_BASELINE`.
+- **Contrôles** : l'export OCSF (tableau JSON ou un objet par ligne) est normalisé. Sans export : `NOT_CONFIGURED`. Les constats d'un autre compte sont ignorés (statut `PARTIAL`). L'Agent 2 n'a pas de règles de détection propres.
 
 La référence n'est jamais créée automatiquement : une personne approuve un instantané (`approve_baseline` dans `database.py` ; l'interface ne le propose pas).
 
@@ -205,11 +214,11 @@ La base n'est pas chiffrée. Le chemin est choisi dans l'ordre : argument `db_pa
 .\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -q
 ```
 
-Résultat du 27 décembre 2026 : **294 tests et 56 sous-tests réussis**, hors ligne, avec des substituts pour AWS et Gemini. Ils vérifient le comportement du code, pas la justesse des notes sur des cas réels.
+Résultat du 29 décembre 2026 : **299 tests et 56 sous-tests réussis, 5 échecs**, hors ligne, avec des substituts pour AWS et Gemini. Les 5 échecs viennent de `tests/test_presentation_jury.py`, qui vise le fichier `presentation_jury.py` retiré du dépôt. Les tests vérifient le comportement du code, pas la justesse des notes sur des cas réels.
 
 ## 7. Limites connues
 
-- Lors des audits réels étudiés, seul IAM a pu être lu : les autres services étaient refusés ou en erreur.
+- Sur le compte d'essai, seule la région `eu-north-1` est autorisée. Le 29 décembre 2026, les sept services y ont été lus sans erreur (29 éléments IAM, 7 EC2, rien dans les autres services).
 - La détection dépend de l'export Prowler et de la référence ; il n'y a pas de règles propres.
 - La collecte IAM détaillée est désactivée par défaut : sans elle, aucun plancher IAM.
 - Poids et seuils non calibrés ; aucune mesure de précision sur des cas annotés.
