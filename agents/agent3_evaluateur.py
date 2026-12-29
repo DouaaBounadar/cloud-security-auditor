@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,12 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env", override=F
 
 # Endpoint Gemini officiel compatible avec le format OpenAI.
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+# Surcharge temporaire : nouvelles tentatives avant la règle de secours.
+RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+RETRY_DELAYS = (2, 4, 8)  # secondes d'attente avant chaque nouvelle tentative
+_sleep = time.sleep
 
 # ==============================================================================
 # CONFIGURATION DU MODÈLE D'ÉVALUATION
@@ -1782,31 +1788,35 @@ def _call_llm_for_gei(
         + json.dumps(context, ensure_ascii=False, indent=2)
     )
 
-    response = requests.post(
-        GEMINI_API_URL,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": model_name,
-            "temperature": 0.0,
-            "response_format": {
-                "type": "json_object",
+    for delay in (*RETRY_DELAYS, None):
+        response = requests.post(
+            GEMINI_API_URL,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
             },
-            "messages": [
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT,
+            json={
+                "model": model_name,
+                "temperature": 0.0,
+                "response_format": {
+                    "type": "json_object",
                 },
-                {
-                    "role": "user",
-                    "content": user_prompt,
-                },
-            ],
-        },
-        timeout=timeout,
-    )
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT,
+                    },
+                    {
+                        "role": "user",
+                        "content": user_prompt,
+                    },
+                ],
+            },
+            timeout=timeout,
+        )
+        if delay is None or getattr(response, "status_code", 200) not in RETRYABLE_STATUS:
+            break
+        _sleep(delay)
 
     response.raise_for_status()
 

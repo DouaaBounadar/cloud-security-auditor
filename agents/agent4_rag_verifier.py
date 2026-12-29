@@ -1833,7 +1833,7 @@ def build_openai_rag_verifier(
         model
         or os.getenv("GEMINI_MODEL")
         or os.getenv("MODEL")
-        or "gemini-2.5-flash"
+        or "gemini-3.5-flash-lite"
     ).strip().strip('"').strip("'")
 
     def _verifier(prompt_payload: Dict[str, Any]) -> str:

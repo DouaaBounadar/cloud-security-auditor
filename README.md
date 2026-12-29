@@ -51,16 +51,15 @@ IAM_FINGERPRINT_KEY=
 
 ### Utiliser Gemini
 
-Sur la page **Accueil**, Gemini est **activé par défaut dès qu'une clé est présente** ; on peut le désactiver avant le lancement. En **Mode expert**, il est désactivé par défaut. Les appels partent vers Google en HTTPS, consomment un quota et peuvent échouer (quota, service indisponible).
+Sur la page **Accueil**, Gemini est **activé par défaut dès qu'une clé est présente** ; on peut le désactiver avant le lancement. Les appels partent vers Google en HTTPS, consomment un quota et peuvent échouer (quota, service indisponible).
 
 ## 2. Utilisation
 
 | Menu | Contenu |
 |---|---|
-| Accueil | Test de connexion AWS, choix des régions, des services et de l'export Prowler, lancement avec autorisation, progression en sept étapes |
+| Accueil | Choix des régions, des services et de l'export Prowler, lancement avec autorisation, progression en huit étapes (la clé Gemini puis la connexion AWS sont vérifiées en premier) |
 | Résultats | Vue générale, Problèmes détectés, Recommandations, Vérification, Comprendre les notes |
 | Historique | Anciens audits relus depuis SQLite, sans recalcul ; démonstration |
-| Mode expert | Réglages détaillés, inventaire, dérives, contrôles, journal, exports JSON, approbation de la référence |
 
 Aucun scan ne démarre à l'ouverture.
 
@@ -95,7 +94,7 @@ La chaîne est synchrone et son ordre est fixe (`run_full_audit`). Les agents so
 
 | Emplacement | Responsabilité |
 |---|---|
-| `app.py` | Point d'entrée, menu, Mode expert, approbation de la référence |
+| `app.py` | Point d'entrée et menu |
 | `orchestrator.py` | Enchaînement, synthèse, reprise des agents 3 et 4 sur une exécution (`run_verification_for_existing_run`, non exposée dans l'interface) |
 | `database.py` | Schéma SQLite, sauvegardes, références, historique |
 | `collection_status.py` | Marquage des données non lues ou non revérifiées |
@@ -106,7 +105,7 @@ La chaîne est synchrone et son ordre est fixe (`run_full_audit`). Les agents so
 | `agents/agent4_rag_verifier.py` | Recherche BM25, affirmations, sources, verdicts |
 | `agents/agent4_orchestrator.py` | Vérification et limite des collectes supplémentaires |
 | `ui/home.py`, `ui/simplified.py` | Accueil et résultats en langage courant |
-| `ui/views.py`, `ui/presentation.py` | Mode expert et mise en forme |
+| `ui/views.py`, `ui/presentation.py` | Ancienne vue détaillée (non affichée) et mise en forme |
 | `ui/service.py`, `ui/examples.py` | Accès au moteur et aux archives ; données de démonstration |
 | `data/knowledge_base/` | 15 passages : documentation AWS (8), Prowler (4), CIS (2), NIST NVD (1) |
 | `tests/` | Tests automatisés |
@@ -139,7 +138,7 @@ Chaque opération garde son résultat. Le statut global vaut `COMPLETED`, `PARTI
 - **Dérive** : les ressources sont appariées par service, type, identifiant et région, puis classées `ADDED`, `REMOVED` ou `MODIFIED`. Les métadonnées volatiles et les propriétés non collectées sont ignorées ; une suppression exige une lecture réussie du service. Sans référence approuvée : `NO_BASELINE`.
 - **Contrôles** : l'export OCSF (tableau JSON ou un objet par ligne) est normalisé. Sans export : `NOT_CONFIGURED`. Les constats d'un autre compte sont ignorés.
 
-La référence n'est jamais créée automatiquement : une personne approuve un instantané (Mode expert).
+La référence n'est jamais créée automatiquement : une personne approuve un instantané (`approve_baseline` dans `database.py` ; l'interface ne le propose pas).
 
 ### Agent 3 : noter
 

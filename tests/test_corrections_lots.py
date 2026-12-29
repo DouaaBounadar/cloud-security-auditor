@@ -82,7 +82,7 @@ def test_agent3_calls_gemini_only(monkeypatch):
     monkeypatch.delenv("MODEL", raising=False)
     assert agent3._call_llm_for_gei({}) == {"G": {}}
     assert sent["url"].startswith("https://generativelanguage.googleapis.com/")
-    assert sent["json"]["model"] == "gemini-2.5-flash"
+    assert sent["json"]["model"] == "gemini-3.5-flash-lite"
     monkeypatch.setenv("MODEL", "gemini-b")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-a")
     agent3._call_llm_for_gei({})

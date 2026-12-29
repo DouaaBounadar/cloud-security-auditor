@@ -65,7 +65,6 @@ def test_read_only_and_origin_is_labelled(tmp_path, monkeypatch, simulated):
     text = page_text(render(monkeypatch, path))
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     assert ("DÉMONSTRATION" in text) is simulated
-    assert ("analyse réelle" in text) is not simulated
 
 
 def test_unverified_problem_is_never_presented_as_confirmed(tmp_path, monkeypatch):
@@ -102,11 +101,11 @@ def test_internal_module_launched_by_mistake_is_not_blank():
 APP = str(Path(PAGE).parent / "app.py")
 
 
-def open_app(monkeypatch, path, simplified=True):
+def open_app(monkeypatch, path, page="Résultats"):
     monkeypatch.setenv("DATABASE_PATH", str(path))
     monkeypatch.setenv("GEMINI_API_KEY", "")
     app = AppTest.from_file(APP, default_timeout=60).run()
-    app.sidebar.radio(key="menu").set_value("Résultats" if simplified else "Mode expert").run()
+    app.sidebar.radio(key="menu").set_value(page).run()
     assert not app.exception
     return app
 
@@ -124,48 +123,17 @@ def test_app_simplified_view_is_read_only_and_starts_nothing(tmp_path, monkeypat
     assert path.read_bytes() == before
     assert not app.sidebar.button and not app.sidebar.toggle
     text = page_text(app)
-    assert "analyse réelle" in text
+    assert "DÉMONSTRATION" not in text
     assert "À vérifier par une personne" in text
-
-
-def test_app_keeps_settings_but_not_scan_authorisation(tmp_path, monkeypatch):
-    app = open_app(monkeypatch, tmp_path / "audit.db", simplified=False)
-    app.sidebar.text_input(key="opt_regions").set_value("us-east-1").run()
-    next(c for c in app.sidebar.checkbox if c.label.startswith("Autoriser les lectures")).check().run()
-    app.sidebar.radio(key="menu").set_value("Résultats").run()
-    app.sidebar.radio(key="menu").set_value("Mode expert").run()
-    assert not app.exception
-    assert app.sidebar.text_input(key="opt_regions").value == "us-east-1"
-    assert not next(c for c in app.sidebar.checkbox if c.label.startswith("Autoriser les lectures")).value
-
-
-def test_app_scan_button_still_passes_the_settings(tmp_path, monkeypatch):
-    received = {}
-
-    def fake_scan(**kwargs):
-        received.update(kwargs)
-        raise RuntimeError("scan simulé")
-
-    monkeypatch.setattr("ui.service.scan", fake_scan)
-    app = open_app(monkeypatch, tmp_path / "audit.db", simplified=False)
-    next(c for c in app.sidebar.checkbox if c.label.startswith("Autoriser les lectures")).check().run()
-    next(b for b in app.sidebar.button if b.label.startswith("Lancer l’audit")).click().run()
-    assert received["regions"] == ["eu-west-3"]
-    assert received["baseline_name"] == "default"
-    assert received["services"] and received["use_llm_agent3"] is False
-    assert received["use_openai_agent4"] is False
-    assert received["enable_targeted_collection"] is False
 
 
 def test_app_demonstration_is_labelled_in_simplified_view(tmp_path, monkeypatch):
     path = tmp_path / "audit.db"
-    app = open_app(monkeypatch, path, simplified=False)
-    next(b for b in app.sidebar.button if b.label.startswith("Lancer la démonstration")).click().run()
-    app.sidebar.radio(key="menu").set_value("Résultats").run()
+    app = open_app(monkeypatch, path, page="Historique")
+    next(b for b in app.button if b.label.startswith("Voir une démonstration")).click().run()
     assert not app.exception
     text = page_text(app)
-    assert "DÉMONSTRATION" in text and "analyse réelle" not in text
-    assert not path.exists()
+    assert "DÉMONSTRATION" in text
 
 
 def test_advice_about_another_subject_is_flagged():

@@ -18,10 +18,10 @@ import streamlit as st
 
 from agents.agent1_cartographe import SERVICE_NAMES, run_cartography
 from agents.agent2_analyste import run_analysis
-from agents.agent3_evaluateur import evaluate_run_risks
+from agents.agent3_evaluateur import DEFAULT_GEMINI_MODEL, GEMINI_API_URL, evaluate_run_risks
 from agents.agent4_rag_verifier import build_openai_rag_verifier
 from ui import service
-from ui.simplified import french_date, mask
+from ui.simplified import failure_reason, french_date, mask
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +40,7 @@ REGIONS = {
     "us-west-2": "Oregon (États-Unis)", "ca-central-1": "Canada", "ap-southeast-1": "Singapour",
 }
 STEPS = (
+    "Vérification de la clé Gemini",
     "Connexion à l'infrastructure",
     "Collecte des informations",
     "Recherche des changements et des problèmes",
@@ -48,7 +49,7 @@ STEPS = (
     "Vérification",
     "Préparation du rapport final",
 )
-ICONS = {"wait": "⚪", "run": "⏳", "done": "✅", "warn": "⚠️", "fail": "❌"}
+ICONS = {"wait": "⚪", "run": "⏳", "done": "✅", "warn": "⚠️", "fail": "❌", "skip": "➖"}
 
 
 class Progress:
@@ -104,6 +105,21 @@ def gemini_configured():
     return bool((os.getenv("GEMINI_API_KEY") or "").strip())
 
 
+def check_gemini():
+    """Envoie une demande minimale à Gemini, sans donnée d'audit. Renvoie (réussite, message sans secret)."""
+    key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+    model = (os.getenv("GEMINI_MODEL") or os.getenv("MODEL") or DEFAULT_GEMINI_MODEL).strip().strip('"').strip("'")
+    try:
+        response = requests.post(GEMINI_API_URL, headers={"Authorization": f"Bearer {key}"},
+                                 json={"model": model, "messages": [{"role": "user", "content": "Réponds OK"}]},
+                                 timeout=20)
+        response.raise_for_status()
+    except Exception as exc:
+        reason = "modèle introuvable" if "404" in str(exc) else failure_reason(f"{type(exc).__name__} {exc}")
+        return False, f"Le test Gemini a échoué ({model}) : {reason}."
+    return True, f"La clé Gemini fonctionne ({model})."
+
+
 def prowler_files():
     return sorted((ROOT / "data").glob("*.ocsf.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 
@@ -130,50 +146,59 @@ def run_audit(*, services, regions, prowler_file, baseline, targeted, use_gemini
     started = perf_counter()
     gemini_calls = []
 
-    progress.set(0, "run")
+    # La clé Gemini d'abord : un échec est signalé, mais n'arrête pas l'audit.
+    if use_gemini:
+        progress.set(0, "run")
+        working, message = check_gemini()
+        progress.set(0, "done" if working else "warn",
+                     message if working else f"{message} L'audit continue.")
+    else:
+        progress.set(0, "skip", "Gemini non utilisé pour cet audit")
+
+    progress.set(1, "run")
     connected, message = check_aws()
     if not connected:
-        progress.set(0, "fail", message)
+        progress.set(1, "fail", message)
         st.error(f"L'audit n'a pas démarré et rien n'a été enregistré. {message}")
         return None
-    progress.set(0, "done")
+    progress.set(1, "done")
 
     def cartography(**kwargs):
-        first = progress.states[1] == "wait"
+        first = progress.states[2] == "wait"
         if first:
-            progress.set(1, "run")
+            progress.set(2, "run")
         else:
-            progress.set(5, "run", "collecte complémentaire en cours")
+            progress.set(6, "run", "collecte complémentaire en cours")
         result = run_cartography(**kwargs)
         if first:
             status = result.get("scan_metadata", {}).get("status")
             count = len(result.get("resources") or [])
-            progress.set(1, "done" if status == "COMPLETED" else "warn",
+            progress.set(2, "done" if status == "COMPLETED" else "warn",
                          f"{count} élément(s) lus" + ("" if status == "COMPLETED"
                                                       else ", certaines lectures ont été refusées"))
         return result
 
     def analysis(**kwargs):
-        progress.set(2, "run")
+        progress.set(3, "run")
         result = run_analysis(**kwargs)
-        progress.set(2, "done")
+        progress.set(3, "done")
         return result
 
     def evaluation(**kwargs):
-        first = progress.states[3] == "wait"
+        first = progress.states[4] == "wait"
         if first:
-            progress.set(3, "run", "réalisée en même temps que l'étape 5")
-            progress.set(4, "run")
+            progress.set(4, "run", "réalisée en même temps que l'étape 6")
+            progress.set(5, "run")
         result = evaluate_run_risks(**kwargs)
         if first:
             items = result.get("assessments") or []
             advised = sum(bool((a["factors"].get("llm_proposal") or {}).get("recommendations")) for a in items)
             fallback = sum(a["factors"].get("mode") == "deterministic_fallback" for a in items)
-            progress.set(3, "warn" if use_gemini and fallback else "done",
+            progress.set(4, "warn" if use_gemini and fallback else "done",
                          f"{len(items)} problème(s) notés")
-            progress.set(4, "done" if advised == len(items) else "warn",
+            progress.set(5, "done" if advised == len(items) else "warn",
                          f"{advised} conseil(s) rédigés sur {len(items)} problème(s)")
-            progress.set(5, "run")
+            progress.set(6, "run")
         return result
 
     def counted_post(*args, **kwargs):
@@ -200,15 +225,15 @@ def run_audit(*, services, regions, prowler_file, baseline, targeted, use_gemini
         return None
 
     failed = sum(code != 200 for code in gemini_calls)
-    progress.set(5, "warn" if failed else "done",
+    progress.set(6, "warn" if failed else "done",
                  f"{failed} demande(s) à Gemini en échec" if failed else "")
-    progress.set(6, "run")
+    progress.set(7, "run")
     name = f"Audit AWS · Scan #{report['run_id']}"
     st.session_state.report = (name, report, datetime.now().strftime("%d/%m/%Y %H:%M"),
                                perf_counter() - started)
     st.session_state.last_audit = {"run_id": report["run_id"], "calls": len(gemini_calls),
                                    "failed": failed, "quota": gemini_calls.count(429)}
-    progress.set(6, "done")
+    progress.set(7, "done")
     return report
 
 
@@ -218,9 +243,6 @@ def go_to_results():
 
 def home():
     st.title("🛡️ Cloud Security Auditor")
-    st.write("Vérifiez la sécurité de votre espace Amazon (AWS) : l'application lit sa configuration "
-             "sans rien modifier, repère les problèmes, évalue leur gravité et propose des actions.")
-
     left, right = st.columns(2)
     aws, gemini = aws_configured(), gemini_configured()
     with left:
@@ -228,9 +250,6 @@ def home():
             st.success("Accès AWS configuré (connexion non encore testée)")
         else:
             st.error("Accès AWS non configuré")
-        if st.button("Tester la connexion AWS"):
-            ok, message = check_aws()
-            (st.success if ok else st.error)(message)
     with right:
         if gemini:
             st.success("Intelligence artificielle Gemini configurée (disponibilité non testée)")
@@ -264,12 +283,6 @@ def home():
 
     use_gemini = st.toggle("Utiliser Gemini pour les notes, les conseils et la vérification",
                            value=gemini, disabled=not gemini, key="home_gemini")
-    if use_gemini:
-        volume = (f"Comptez environ une demande par problème pour la notation ({checks} ici, plus les "
-                  "changements), puis jusqu'à environ autant pour la vérification."
-                  if checks else "Comptez une à deux demandes par problème.")
-        st.info("Des informations filtrées et anonymisées seront envoyées à Gemini. "
-                f"{volume} Votre quota sera consommé.")
     confirmed = st.checkbox("J'autorise la lecture de mon compte AWS, l'enregistrement des résultats "
                             "sur cet ordinateur" + (" et l'envoi à Gemini" if use_gemini else ""),
                             key="home_confirm")

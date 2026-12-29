@@ -329,8 +329,6 @@ def overview(views, summary, run):
         tiles.append(("Non évalués", counts["UNKNOWN"], LEVELS["UNKNOWN"][1]))
     st.html('<div class="vs-grid">' + "".join(
         f'<div class="vs-tile" style="--c:{c}"><b>{n}</b>{t}</div>' for t, n, c in tiles) + "</div>")
-    st.caption("Plus la note est haute, plus le risque est important. La note moyenne est calculée par "
-               "cette page : le système note chaque problème, mais ne donne pas de note globale officielle.")
 
     st.markdown("**Répartition par gravité**")
     st.html(severity_bars(views, summary))
@@ -349,14 +347,9 @@ def overview(views, summary, run):
     st.html("".join(bar(name, count, total, "#5183d7", count) for name, count in ordered[:RESOURCE_LIMIT]))
     if len(ordered) > RESOURCE_LIMIT:
         st.caption(f"et {len(ordered) - RESOURCE_LIMIT} autre(s).")
-    if run.get("status", "COMPLETED") != "COMPLETED":
-        st.warning("L'analyse n'a pas pu tout lire : certains éléments ont été refusés ou ont échoué. "
-                   "L'absence de problème ailleurs ne prouve pas que tout va bien.")
 
 
 def problems(views):
-    st.caption("Du plus grave au moins grave. « Signalé » ne veut pas dire « prouvé » : "
-               "regardez l'étiquette de vérification.")
     chosen = st.radio("Afficher", ["Tous"] + [LEVELS[k][0] for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW")],
                       horizontal=True, key="vs_level")
     shown = [v for v in views if chosen == "Tous" or LEVELS[level_of(v)][0] == chosen]
@@ -374,17 +367,8 @@ def problems(views):
 
 
 def recommendations(views):
-    st.caption("Conseils rédigés par le troisième assistant du système (intelligence artificielle), "
-               "liés au problème pour lequel ils ont été écrits. "
-               "Le quatrième vérifie l'analyse du problème, pas le texte du conseil. Rien n'a été exécuté. "
-               "Les mots techniques sont simplifiés ; le texte exact reste consultable.")
     advised = [v for v in views if v["llm_recommendations"]["items"]]
     missing = len(views) - len(advised)
-    flagged = sum(bool(doubtful(v["technical"]["rule_id"], item))
-                  for v in advised for item in v["llm_recommendations"]["items"])
-    if flagged:
-        st.warning(f"{flagged} conseil(s) ne semblent pas répondre à leur problème. Ils sont signalés "
-                   "ci-dessous par une comparaison de mots faite par cette page, à faire vérifier.")
     for view in first_ones(advised, "vs_all_advice"):
         items = view["llm_recommendations"]["items"]
         title = wording(view)[0]
@@ -562,9 +546,6 @@ def render_simplified(opened=None):
         data = service.history(run)
         if run["is_simulated"]:
             st.error("DÉMONSTRATION : ces résultats sont simulés et ne décrivent aucun compte réel.")
-        else:
-            st.success("Résultats enregistrés d'une analyse réelle du compte. "
-                       "Ils datent du jour de l'analyse : la situation a pu changer depuis.")
         if run["status"] == "ERROR":
             st.error("Cette analyse a échoué en grande partie : ses résultats ne sont pas fiables.")
 
